@@ -269,7 +269,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 		return nearbyCity(player, CityNPC.Type.EXPORTER)?.territoryId == city.territoryId
 	}
 
-	/** Starts a durable, one-crate-at-a-time loader. The caller must charge only after this reservation succeeds. */
+	/** Places crates only after the paid operation is saved. */
 	fun beginLoading(player: Player, ship: ActiveControlledStarship, crateItem: ItemStack, count: Int, onPersisted: (Boolean) -> Unit = {}): Boolean {
 		if (!canStartLoading(player, ship, count)) return false
 		val shipmentId = getShipmentItemId(crateItem) ?: return false
@@ -278,7 +278,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 		val integration = integrations[key] ?: return false
 		val slots = reserveNonAdjacentSlots(emptyValidSlots(ship, cargoSlots(ship)), count)
 		if (slots.size != count) return false
-		val items = List(count) { crateItem.clone() }
+		val items = listOf(crateItem.clone())
 		val now = System.currentTimeMillis()
 		val state = CargoOperationData(
 			shipId = ship.data._id as Oid<StarshipData>,
@@ -299,46 +299,43 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 		if (existing != null && existing.status in ACTIVE_STATUS_NAMES) return false
 		operationStates[key] = state
 		operations[key] = snapshot
-		runtimes[key] = RuntimeOperation(ship, integration, state, items, slots, nextLoadAtNanos = System.nanoTime() + NANOS_PER_CRATE, ready = false)
-		updateDisplays(key)
+		val runtime = RuntimeOperation(ship, integration, state, items, slots, nextLoadAtNanos = System.nanoTime() + NANOS_PER_CRATE, ready = false)
+		runtimes[key] = runtime
 		val persistedState = state.copy(slotKeys = state.slotKeys.toList(), queuedItems = state.queuedItems.toList())
 		try {
 			dbWriter.execute {
-				try {
-					CargoOperationData.save(persistedState)
-					Tasks.sync {
-						val runtime = runtimes[key]
-						if (runtime != null) runtime.ready = true
-						onPersisted(true)
+				val saved = runCatching { CargoOperationData.save(persistedState) }
+					.onFailure { log.error("Unable to persist cargo loading for ${ship.dataId}", it) }
+					.isSuccess
+				Tasks.sync {
+					if (runtimes[key] === runtime) {
+						if (saved) runtime.ready = true
+						else failOperation(key, forfeitLoading = false)
 					}
-				} catch (exception: Throwable) {
-					log.error("Unable to persist Jump Freighter cargo loading operation for ${ship.dataId}", exception)
-					Tasks.sync {
-						failOperation(key, forfeitLoading = false)
-						onPersisted(false)
-					}
+					onPersisted(saved)
 				}
 			}
 		} catch (exception: Throwable) {
 			log.error("Unable to queue Jump Freighter cargo loading persistence for ${ship.dataId}", exception)
 			failOperation(key, forfeitLoading = false)
-			onPersisted(false)
+			return false
 		}
+		runCatching { updateDisplays(key) }.onFailure { log.error("Unable to update cargo displays for ${ship.dataId}", it) }
 		return true
 	}
 
 	private fun recoverLoading(ship: ActiveControlledStarship, integration: CargoIntegration, state: CargoOperationData) {
 		val key = ship.dataId as Oid<*>
 		if (runtimes.containsKey(key)) return
-		val item = state.queuedItems.mapNotNull { encoded ->
-			runCatching { ItemStack.deserializeBytes(Base64.getDecoder().decode(encoded)) }.getOrNull()
-		}
+		val items = runCatching {
+			state.queuedItems.map { ItemStack.deserializeBytes(Base64.getDecoder().decode(it)) }
+		}.getOrNull()
 		val slots = state.slotKeys.mapNotNull(::decodeSlot)
-		if (item.size != state.total || slots.size != state.total || slots.any { !ship.contains(it.piston.x, it.piston.y, it.piston.z) }) {
+		if (items == null || (items.size != 1 && items.size != state.total) || slots.size != state.total || slots.any { !ship.contains(it.piston.x, it.piston.y, it.piston.z) }) {
 			failOperation(key, forfeitLoading = true)
 			return
 		}
-		runtimes[key] = RuntimeOperation(ship, integration, state, item, slots, nextLoadAtNanos = System.nanoTime() + NANOS_PER_CRATE, ready = true)
+		runtimes[key] = RuntimeOperation(ship, integration, state, items, slots, nextLoadAtNanos = System.nanoTime() + NANOS_PER_CRATE, ready = true)
 		updateDisplays(key)
 	}
 
@@ -642,7 +639,8 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 			val slot = runtime.slots[index]
 			val existing = readCrate(runtime.ship, slot)
 			val alreadyPlaced = existing != null && getShipmentItemId(existing) == runtime.state.shipmentId
-			if (!alreadyPlaced && (existing != null || !placeCrate(runtime.ship, slot, runtime.items[index]))) {
+			val item = runtime.items.singleOrNull() ?: runtime.items[index]
+			if (!alreadyPlaced && (existing != null || !placeCrate(runtime.ship, slot, item))) {
 				log.warn("Jump Freighter cargo slot became invalid for ship ${runtime.ship.dataId}; stopping loading safely")
 				failOperation(key, forfeitLoading = true)
 				continue@operationLoop

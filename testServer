@@ -1,6 +1,6 @@
 #!/bin/sh
 
-doSudo="true"
+doSudo="false"
 type "sudo" > /dev/null || doSudo="false"
 
 safeSudo() {

@@ -60,6 +60,7 @@ class TextInputMenu<T : Any>(
 	var currentInput = ""
 
 	override fun buildWindow(): Window {
+		currentInput = ""
 		val gui = Gui.normal()
 			.setStructure(". v x")
 			.addIngredient('.', GuiItems.blankItem)
@@ -72,9 +73,9 @@ class TextInputMenu<T : Any>(
 			.setGui(gui)
 			.addRenameHandler { string ->
 				currentInput = string
-				confirmButton.update()
+				confirmButton.update(string)
 			}
-			.build()
+			.build().also { confirmButton.update() }
 	}
 
 	override fun buildTitle(): Component = GuiText("")
@@ -112,14 +113,10 @@ class TextInputMenu<T : Any>(
 			loreOverride = lore
 		}
 
-		private fun getSuccessState(result: ValidatorResult.ValidatorSuccess<T>): ItemStack {
+		private fun getSuccessState(result: ValidatorResult.ValidatorSuccess<T>, lore: List<Component>?): ItemStack {
 			val base = GuiItem.CHECKMARK.makeItem().updateDisplayName(text("Confirm", NamedTextColor.GREEN))
 
-			if (loreOverride != null) {
-				val clone = loreOverride!!.toList()
-				loreOverride = null
-				return base.updateLore(clone)
-			}
+			if (lore != null) return base.updateLore(lore)
 
 			if (result is ValidatorResult.ValidatorSuccessSingleEntry<*>) {
 				result as ValidatorResult.ValidatorSuccessSingleEntry<T>
@@ -149,50 +146,44 @@ class TextInputMenu<T : Any>(
 			return base
 		}
 
-		private fun getFailureState(result: ValidatorResult.FailureResult<T>): ItemStack {
+		private fun getFailureState(result: ValidatorResult.FailureResult<T>, lore: List<Component>?): ItemStack {
 			val base = ItemStack(Material.BARRIER)
 				.updateDisplayName(text("Invalid Input!", NamedTextColor.RED))
 
-			if (loreOverride != null) {
-				val clone = loreOverride!!.toList()
-				loreOverride = null
-
-				base.updateLore(clone)
-				return base
-			}
-
+			if (lore != null) return base.updateLore(lore)
 			return base.updateLore(result.message)
 		}
 
 		private var provider = loadingItem
-		private var loaded: Boolean = false
+		private var revision = 0L
 
 		override fun getItemProvider(): ItemProvider = provider
 
 		override fun handleClick(clickType: ClickType, player: Player, event: InventoryClickEvent) {
-			if (!loaded) return
-
-			val result = parent.inputValidator.isValid(parent.currentInput)
+			val input = (parent.getOpenWindow() as? AnvilWindow)?.renameText ?: parent.currentInput
+			val result = parent.inputValidator.isValid(input)
 			if (result !is ValidatorResult.ValidatorSuccess<T>) return notifyWindows()
 			parent.successfulInputHandler.invoke(this, clickType, result)
 			parent.refreshTitle()
 		}
 
-		fun update() {
+		fun update(input: String = parent.currentInput) {
+			val request = ++revision
+			val lore = loreOverride
 			provider = loadingItem
-			loaded = false
 			notifyWindows()
 
 			Tasks.async {
-				val item = when (val result = parent.inputValidator.isValid(parent.currentInput)) {
-					is ValidatorResult.ValidatorSuccess -> getSuccessState(result)
-					is ValidatorResult.FailureResult -> getFailureState(result)
+				val item = when (val result = parent.inputValidator.isValid(input)) {
+					is ValidatorResult.ValidatorSuccess -> getSuccessState(result, lore)
+					is ValidatorResult.FailureResult -> getFailureState(result, lore)
 				}
-
-				provider = ItemProvider { item }
-
-				loaded = true
-				Tasks.sync { notifyWindows() }
+				Tasks.sync {
+					if (request != revision) return@sync
+					if (loreOverride === lore) loreOverride = null
+					provider = ItemProvider { item }
+					notifyWindows()
+				}
 			}
 		}
 	}

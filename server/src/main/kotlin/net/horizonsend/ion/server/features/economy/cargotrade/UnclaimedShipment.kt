@@ -15,9 +15,10 @@ data class UnclaimedShipment(
 	val crateCost: Double,
 	val crateRevenue: Double,
 	var expiryDays: Int,
-	var isAvailable: Boolean = true,
 	private val fromPlanet: String,
 	private val toPlanet: String
 ) {
+	internal val reservation = ShipmentReservation()
+	val isAvailable: Boolean get() = reservation.isAvailable
 	val routeValue = CargoCrates[crate].getValue(fromPlanet) - CargoCrates[crate].getValue(toPlanet)
 }
