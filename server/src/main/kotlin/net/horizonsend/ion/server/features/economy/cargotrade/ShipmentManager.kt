@@ -39,6 +39,7 @@ import net.horizonsend.ion.server.features.progression.achievements.rewardAchiev
 import net.horizonsend.ion.server.features.space.Space
 import net.horizonsend.ion.server.features.starship.StarshipType
 import net.horizonsend.ion.server.features.starship.TypeCategory
+import net.horizonsend.ion.server.features.starship.active.ActiveControlledStarship
 import net.horizonsend.ion.server.features.world.IonWorld
 import net.horizonsend.ion.server.features.world.IonWorld.Companion.ion
 import net.horizonsend.ion.server.gui.invui.misc.util.input.TextInputMenu.Companion.openInputMenu
@@ -99,7 +100,136 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 object ShipmentManager : IonServerComponent() {
-	private data class Delivery(
+	data class CargoImportSource(val item: () -> ItemStack?, val removeAfterImport: () -> Boolean)
+
+	class JumpFreighterImportSession internal constructor(
+		private val player: Player,
+		private val city: TradeCityData,
+		private val sources: List<CargoImportSource>,
+		private val deliveries: Map<String, Delivery>,
+		private val canContinue: () -> Boolean
+	) {
+		private val updatedShipments = mutableSetOf<String>()
+		var processed: Int = 0
+			private set
+		val total: Int get() = sources.size
+		var failed: Boolean = false
+			private set
+		private var finished = false
+
+		private fun importerIsAvailable(): Boolean = runCatching { canContinue() }
+			.onFailure { log.error("Unable to revalidate importer ${city.displayName} during Jump Freighter import", it) }
+			.getOrDefault(false)
+
+		fun processNextAsync(onComplete: () -> Unit) {
+			if (finished || failed) return onComplete()
+			if (!importerIsAvailable()) { failed = true; return onComplete() }
+			while (processed < sources.size) {
+				val source = sources[processed]
+				val item = source.item()
+				val shipmentId = item?.let(ShipmentManager::getShipmentItemId)
+				val delivery = shipmentId?.let(deliveries::get)
+				if (item == null || delivery == null || delivery.totalCrates - delivery.oldDeliveredCrates - delivery.newDeliveredCrates <= 0) {
+					processed++
+					continue
+				}
+				Tasks.async {
+					val reserved = runCatching { CargoCrateShipment.addSold(delivery.id, 1) }
+						.onFailure { log.error("Unable to reserve shipment crate ${delivery.id} for import", it) }
+						.getOrDefault(false)
+					Tasks.sync {
+						if (!reserved) {
+							failed = true
+							onComplete()
+							return@sync
+						}
+						if (finished) {
+							Tasks.async {
+								runCatching { CargoCrateShipment.removeSold(delivery.id, 1) }
+									.onFailure { log.error("Unable to release shipment crate reservation ${delivery.id}", it) }
+								Tasks.sync(onComplete)
+							}
+							return@sync
+						}
+						if (!importerIsAvailable()) {
+							Tasks.async {
+								runCatching { CargoCrateShipment.removeSold(delivery.id, 1) }
+									.onFailure { log.error("Unable to release shipment crate reservation ${delivery.id}", it) }
+								Tasks.sync { failed = true; onComplete() }
+							}
+							return@sync
+						}
+						val removed = runCatching { source.removeAfterImport() }
+							.onFailure { log.error("Unable to remove imported crate from Jump Freighter slot for shipment ${delivery.id}", it) }
+							.getOrDefault(false)
+						if (!removed) {
+							Tasks.async {
+								runCatching { CargoCrateShipment.removeSold(delivery.id, 1) }
+									.onFailure { log.error("Unable to release shipment crate reservation ${delivery.id}", it) }
+								Tasks.sync { failed = true; onComplete() }
+							}
+							return@sync
+						}
+						delivery.newDeliveredCrates++
+						updatedShipments += delivery.id
+						processed++
+						onComplete()
+					}
+				}
+				return
+			}
+			onComplete()
+		}
+
+		fun finish(stopped: Boolean) {
+			if (finished) return
+			finished = true
+			val updated = updatedShipments.mapNotNull(deliveries::get)
+			runCatching { settleCargoDeliveries(player, city, updated, automated = true) }
+				.onFailure { log.error("Unable to settle Jump Freighter import at ${city.displayName}", it) }
+			if (!stopped && player.isOnline) {
+				val imported = updated.sumOf { it.newDeliveredCrates }
+				if (imported > 0) {
+					player msg "&dJump Freighter import complete at ${city.displayName}: &b$imported &dcrates delivered."
+					player.rewardAchievement(Achievement.COMPLETE_CARGO_RUN)
+				}
+			}
+		}
+	}
+
+	fun prepareJumpFreighterImport(
+		player: Player,
+		city: TradeCityData,
+		sources: List<CargoImportSource>,
+		canContinue: () -> Boolean = { true },
+		callback: (JumpFreighterImportSession?) -> Unit
+	) {
+		val detected = runCatching { sources.mapNotNull { source -> source.item()?.let(::getShipmentItemId) }.toSet() }
+			.getOrElse {
+				log.error("Unable to inspect Jump Freighter cargo slots before import", it)
+				callback(null)
+				return
+			}
+		if (detected.isEmpty()) return callback(null)
+		Tasks.async {
+			try {
+				val deliveries = fillShipmentInfo(detected, player, city)
+				Tasks.sync {
+					val eligible = sources.filter { source ->
+						val delivery = source.item()?.let(::getShipmentItemId)?.let(deliveries::get)
+						delivery?.destinationCity?.territoryId == city.territoryId
+					}
+					if (eligible.isEmpty()) callback(null)
+					else callback(JumpFreighterImportSession(player, city, eligible, deliveries, canContinue))
+				}
+			} catch (exception: Throwable) {
+				log.error("Unable to validate Jump Freighter shipment destinations for ${city.displayName}", exception)
+				Tasks.sync { callback(null) }
+			}
+		}
+	}
+
+	internal data class Delivery(
 		val id: String,
 		val crate: CargoCrate,
 		var newDeliveredCrates: Int,
@@ -112,6 +242,44 @@ object ShipmentManager : IonServerComponent() {
 		val isReturn: Boolean,
 		val routeValue: Double
 	)
+
+	/** Applies the established shipment payout rules to crates already removed from their source. */
+	private fun settleCargoDeliveries(player: Player, city: TradeCityData, deliveries: List<Delivery>, automated: Boolean) {
+		if (deliveries.isEmpty()) return
+		var revenue = 0.0
+		var xp = 0.0
+		for (delivery in deliveries) {
+			val amount = delivery.newDeliveredCrates
+			if (amount <= 0) continue
+			val unitRevenue = if (delivery.isReturn) delivery.crateCost else delivery.crateRevenue
+			val earned = unitRevenue * amount
+			revenue += earned
+			if (!delivery.isReturn) xp += balancing.importExport.baseCrateXP * amount
+			if (!automated && player.isOnline) player msg "&dDelivered $amount ${delivery.crate.name} Crates for ${earned.toCreditsString()}"
+		}
+		if (xp > 0) SLXP.addAsync(player, (xp * randomDouble(balancing.importExport.minXPFactor, balancing.importExport.maxXPFactor)).roundToInt())
+		val tax = (revenue * city.tax).roundToInt()
+		revenue -= tax
+		val dominionBonus = revenue * DominionTerritoryBuffTypes.getCrateBonus(player)
+		revenue += dominionBonus
+		val playerNationId = PlayerCache[player].nationOid
+		val playerRegion = player.world.ion.getSpaceRegion()
+		for (beacon in Regions.getAllOf<RegionRegionalObjective>()) {
+			val beaconRegion = beacon.bukkitWorld?.ion?.getSpaceRegion() ?: continue
+			if (beacon.type != RegionalObjectiveType.TAX_BEACON || beaconRegion != playerRegion) continue
+			val beaconNationId = beacon.nation ?: continue
+			if (beaconNationId == playerNationId) continue
+			val beaconTax = (revenue * 0.10).roundToInt()
+			revenue -= beaconTax
+			Nation.deposit(beaconNationId, beaconTax)
+			if (player.isOnline) player.information("Paid ${beaconTax.toCreditsString()} tax to the controlling nation of ${beaconRegion.name}.")
+		}
+		if (revenue > 0) {
+			if (!automated && player.isOnline) player msg "&1Revenue from imported shipments, after tax: &b${revenue.toCreditsString()} &8(&c${tax.toCreditsString()} tax&8)"
+			VAULT_ECO.depositPlayer(player, revenue)
+			giveSettlementProfit(player.name, city, tax)
+		}
+	}
 
 	/*
 	private data class TradeTimeLimitData(
@@ -160,6 +328,15 @@ object ShipmentManager : IonServerComponent() {
 	private fun getShipments(territoryId: Oid<Territory>): List<UnclaimedShipment> = shipments[territoryId] ?: listOf()
 
 	fun openShipmentSelectMenu(player: Player, cityInfo: TradeCityData) = Tasks.async {
+		openShipmentSelectMenu(player, cityInfo, null)
+	}
+
+	fun openJumpFreighterShipmentSelectMenu(player: Player, cityInfo: TradeCityData, ship: ActiveControlledStarship) = Tasks.async {
+		if (!JumpFreighterCargoAutomation.validateExportContext(player, ship, cityInfo)) return@async
+		openShipmentSelectMenu(player, cityInfo, ship)
+	}
+
+	private fun openShipmentSelectMenu(player: Player, cityInfo: TradeCityData, ship: ActiveControlledStarship?) = Tasks.async {
 		val gui = PagedGui.items()
 			.setStructure(
 				". . . . . . . . .",
@@ -171,7 +348,7 @@ object ShipmentManager : IonServerComponent() {
 
 		getShipments(cityInfo.territoryId).forEachIndexed { index, shipment: UnclaimedShipment ->
 			if (shipment.isAvailable) {
-				gui.setItem(index, 1, getCrateMenuItem(shipment, player))
+				gui.setItem(index, 1, getCrateMenuItem(shipment, player, ship))
 				gui.setItem(index, 2, getPlanetItem(shipment))
 			}
 		}
@@ -196,14 +373,14 @@ object ShipmentManager : IonServerComponent() {
 			}
 	}
 
-	private fun getCrateMenuItem(shipment: UnclaimedShipment, player: Player): AbstractItem {
+	private fun getCrateMenuItem(shipment: UnclaimedShipment, player: Player, ship: ActiveControlledStarship?): AbstractItem {
 		val item = CrateItems[CargoCrates[shipment.crate]]
 
 		item.updateLore(getCrateItemLore(shipment).map { deserializeComponent(it, legacyAmpersand) })
 
 		return item.makeGuiButton { _, _ ->
 			player.closeInventory()
-			openAmountPrompt(player, shipment)
+			openAmountPrompt(player, shipment, ship)
 		}
 	}
 
@@ -226,15 +403,21 @@ object ShipmentManager : IonServerComponent() {
 		return shipment.to.planetIcon.makeGuiButton { _, _ ->  }
 	}
 
-	private fun openAmountPrompt(player: Player, shipment: UnclaimedShipment) {
-		val maxCrateCount = StarshipType.entries
-			.filter { it.canUse(player) }
-			.filter { it.typeCategory == TypeCategory.TRADE_SHIP }
-			// Crate limit equation
-			.maxOf { (min(0.015 * it.maxSize, sqrt(it.maxSize.toDouble())) * it.crateLimitMultiplier).toInt() }
+	private fun openAmountPrompt(player: Player, shipment: UnclaimedShipment, ship: ActiveControlledStarship?) {
+		val maxCrateCount = if (ship != null) {
+			JumpFreighterCargoAutomation.availableSlotCount(ship)
+		} else {
+			StarshipType.entries
+				.filter { it.canUse(player) && it.typeCategory == TypeCategory.TRADE_SHIP }
+				.maxOfOrNull { (min(0.015 * it.maxSize, sqrt(it.maxSize.toDouble())) * it.crateLimitMultiplier).toInt() } ?: 0
+		}
 
 		val min = balancing.generator.minShipmentSize
 		val max = min(balancing.generator.maxShipmentSize, maxCrateCount)
+		if (max < min) {
+			player.userError(if (ship == null) "You can't carry the minimum quantity for this shipment." else "This ship does not have enough empty cargo slots for this shipment.")
+			return
+		}
 
 		player.openInputMenu(
 			prompt = "Select amount of crates:".toComponent(),
@@ -248,7 +431,7 @@ object ShipmentManager : IonServerComponent() {
 		) { _, result ->
 			if (result !is ValidatorResult.ValidatorSuccessSingleEntry) return@openInputMenu
 
-			giveShipment(player, shipment, result.result)
+			giveShipment(player, shipment, result.result, ship)
 			return@openInputMenu
 		}
 	}
@@ -258,12 +441,17 @@ object ShipmentManager : IonServerComponent() {
 	private const val TRADE_LIMIT_PER_CITY_PER_DAY = 3
 	 */
 
-	private fun giveShipment(player: Player, shipment: UnclaimedShipment, count: Int) {
+	private fun giveShipment(player: Player, shipment: UnclaimedShipment, count: Int, jumpFreighter: ActiveControlledStarship? = null) {
 		val cost = getCost(shipment, count)
 
 		if (!VAULT_ECO.has(player, cost)) {
 			player.userError("You can't afford that shipment! It costs ${cost.toCreditsString()}")
 			return
+		}
+		if (jumpFreighter != null) {
+			if (!shipment.isAvailable) return player.userError("That shipment is already being purchased.")
+			// Reserve the shared menu entry before database work to prevent a second purchase racing this one.
+			shipment.isAvailable = false
 		}
 
 		Tasks.async {
@@ -305,6 +493,7 @@ object ShipmentManager : IonServerComponent() {
 
 			val currentTerritory = Regions.findFirstOf<RegionTerritory>(player.location)
 			if (currentTerritory == null) {
+				if (jumpFreighter != null) shipment.isAvailable = true
 				player.serverError("There was an error creating your shipment, please try again.")
 				return@async
 			}
@@ -312,13 +501,14 @@ object ShipmentManager : IonServerComponent() {
 			val item = runCatching { makeShipmentAndItem(playerId, currentTerritory.id, shipment, count) }
 				.getOrElse { exception ->
 					exception.printStackTrace()
+					if (jumpFreighter != null) shipment.isAvailable = true
 
 					player.serverError("There was an error creating your shipment, please try again.")
 					return@async
 				}
 
 			Tasks.sync {
-				if (!shipment.isAvailable) { // someone else might've got it in the process
+				if (jumpFreighter == null && !shipment.isAvailable) { // someone else might've got it in the process
 					return@sync player.serverError("Shipment is not available")
 				}
 
@@ -340,13 +530,57 @@ object ShipmentManager : IonServerComponent() {
 				}
 				 */
 
-				completePurchase(player, shipment, item, count)
+				if (jumpFreighter == null) {
+					completePurchase(player, shipment, item, count)
+				} else {
+					if (!JumpFreighterCargoAutomation.validateExportContext(player, jumpFreighter, shipment.from) ||
+						!JumpFreighterCargoAutomation.canStartLoading(player, jumpFreighter, count)) {
+						CargoCrateShipment.getByItemId(getShipmentItemId(item) ?: "")?.let { CargoCrateShipment.delete(it._id) }
+						shipment.isAvailable = true
+						player.userError("The Jump Freighter cargo operation could not be reserved; you were not charged.")
+						return@sync
+					}
+					val withdrawal = runCatching { VAULT_ECO.withdrawPlayer(player, getCost(shipment, count)) }.getOrNull()
+					if (withdrawal?.transactionSuccess() != true) {
+						CargoCrateShipment.getByItemId(getShipmentItemId(item) ?: "")?.let { CargoCrateShipment.delete(it._id) }
+						shipment.isAvailable = true
+						player.userError("Payment failed; the shipment was not purchased.")
+						return@sync
+					}
+					if (!JumpFreighterCargoAutomation.beginLoading(player, jumpFreighter, item, count) { persisted ->
+						if (persisted) {
+							sendAcceptedMessages(shipment, player, count, automated = true)
+						} else {
+							refundJumpFreighterPurchase(player, getCost(shipment, count))
+							CargoCrateShipment.getByItemId(getShipmentItemId(item) ?: "")?.let { CargoCrateShipment.delete(it._id) }
+							shipment.isAvailable = true
+							player.userError("Cargo loading could not be saved. The shipment was canceled.")
+						}
+					}) {
+						refundJumpFreighterPurchase(player, getCost(shipment, count))
+						CargoCrateShipment.getByItemId(getShipmentItemId(item) ?: "")?.let { CargoCrateShipment.delete(it._id) }
+						shipment.isAvailable = true
+						player.userError("Loading could not start. The shipment was canceled.")
+						return@sync
+					}
+				}
 				player.closeInventory()
 			}
 		}
 	}
 
 	private fun getCost(shipment: UnclaimedShipment, count: Int) = shipment.crateCost * count
+
+	private fun refundJumpFreighterPurchase(player: Player, amount: Double) {
+		val refunded = runCatching { VAULT_ECO.depositPlayer(player, amount).transactionSuccess() }
+			.getOrElse { exception ->
+				log.error("Failed to refund Jump Freighter shipment payment for ${player.uniqueId}", exception)
+				false
+			}
+		if (!refunded) {
+			player.serverError("Your cargo operation was canceled, but the payment refund failed. Please contact staff.")
+		}
+	}
 
 	private fun completePurchase(player: Player, shipment: UnclaimedShipment, crateItem: ItemStack, count: Int) {
 		VAULT_ECO.withdrawPlayer(player, getCost(shipment, count))
@@ -365,7 +599,7 @@ object ShipmentManager : IonServerComponent() {
 		}
 	}
 
-	private fun sendAcceptedMessages(shipment: UnclaimedShipment, player: Player, count: Int) {
+	private fun sendAcceptedMessages(shipment: UnclaimedShipment, player: Player, count: Int, automated: Boolean = false) {
 		val costString = getCost(shipment, count).toCreditsString()
 		val revenueString = (shipment.crateRevenue * count).toCreditsString()
 		val planetName = Regions.get<RegionTerritory>(shipment.to.territoryId).world
@@ -374,7 +608,7 @@ object ShipmentManager : IonServerComponent() {
 			"to &a${shipment.to.displayName}&2 on &a$planetName&2 " +
 			"in exchange for a total revenue of &a$revenueString"
 
-		player msg "&7&oThe items can only be picked up by you for one hour, " +
+		if (!automated) player msg "&7&oThe items can only be picked up by you for one hour, " +
 			"or until you pick them up (and drop them again), so move them to your ship!"
 
 		log.info("${player.name} accepted a shipment for $costString to deliver $count Crates " +
@@ -645,7 +879,7 @@ object ShipmentManager : IonServerComponent() {
 			}
 
 			val sold = shipment.soldCrates
-			val total = shipment.totalCrates
+			val total = (shipment.totalCrates - shipment.forfeitedCrates).coerceAtLeast(0)
 			val cost = shipment.crateCost
 			val revenue = shipment.crateRevenue
 

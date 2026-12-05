@@ -1,0 +1,57 @@
+package net.horizonsend.ion.common.database.schema.economy
+
+import net.horizonsend.ion.common.database.DbObject
+import net.horizonsend.ion.common.database.Oid
+import net.horizonsend.ion.common.database.OidDbObjectCompanion
+import net.horizonsend.ion.common.database.objId
+import net.horizonsend.ion.common.database.schema.misc.SLPlayerId
+import net.horizonsend.ion.common.database.schema.starships.StarshipData
+import org.litote.kmongo.ensureUniqueIndex
+import org.litote.kmongo.eq
+import org.litote.kmongo.setValue
+
+/** Durable checkpoint for the current cargo operation of one player Jump Freighter. */
+data class JumpFreighterCargoOperation(
+	override val _id: Oid<JumpFreighterCargoOperation> = objId(),
+	val shipId: Oid<StarshipData>,
+	var owner: SLPlayerId,
+	var operationType: String,
+	var status: String,
+	var processed: Int,
+	var total: Int,
+	var startedAtMillis: Long,
+	var updatedAtMillis: Long,
+	var slotKeys: List<String> = emptyList(),
+	var queuedItems: List<String> = emptyList(),
+	var shipmentId: String? = null,
+	var destinationTerritory: String? = null
+) : DbObject {
+	companion object : OidDbObjectCompanion<JumpFreighterCargoOperation>(JumpFreighterCargoOperation::class, setup = {
+		ensureUniqueIndex(JumpFreighterCargoOperation::shipId)
+	}) {
+		fun getForShip(ship: Oid<StarshipData>): JumpFreighterCargoOperation? =
+			findOne(JumpFreighterCargoOperation::shipId eq ship)
+
+		fun save(state: JumpFreighterCargoOperation) {
+			val existing = getForShip(state.shipId)
+			if (existing == null) {
+				col.insertOne(state)
+				return
+			}
+			updateById(
+				existing._id,
+				setValue(JumpFreighterCargoOperation::owner, state.owner),
+				setValue(JumpFreighterCargoOperation::operationType, state.operationType),
+				setValue(JumpFreighterCargoOperation::status, state.status),
+				setValue(JumpFreighterCargoOperation::processed, state.processed),
+				setValue(JumpFreighterCargoOperation::total, state.total),
+				setValue(JumpFreighterCargoOperation::startedAtMillis, state.startedAtMillis),
+				setValue(JumpFreighterCargoOperation::updatedAtMillis, state.updatedAtMillis),
+				setValue(JumpFreighterCargoOperation::slotKeys, state.slotKeys),
+				setValue(JumpFreighterCargoOperation::queuedItems, state.queuedItems),
+				setValue(JumpFreighterCargoOperation::shipmentId, state.shipmentId),
+				setValue(JumpFreighterCargoOperation::destinationTerritory, state.destinationTerritory)
+			)
+		}
+	}
+}

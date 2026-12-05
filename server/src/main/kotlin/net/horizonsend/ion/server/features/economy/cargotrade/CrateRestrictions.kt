@@ -63,36 +63,36 @@ object CrateRestrictions : IonServerComponent() {
 		// If it is not cancelled here, it should bypass protection.
 		event.isCancelled = true
 
-		val against = event.blockAgainst
-		val direction = against.getFace(block)
-
-		if (against.type != CRATE_HOLDER || (against.state.blockData as Directional).facing != direction) {
-			event.player.sendActionBar("${RED}You can only place cargo crates against retracted sticky piston heads!")
+		val failure = validateCargoCratePlacement(event.blockAgainst, block)
+		if (failure != null) {
+			event.player.sendActionBar("$RED$failure")
 			return
-		}
-
-		for (i in 1..MIN_FREE_SPACE) {
-			if (block.getRelative(direction, i).type != Material.AIR) {
-				event.player.sendActionBar("${RED}Must be at least $MIN_FREE_SPACE block(s) of space beyond the crate!")
-				return
-			}
-		}
-
-		for (x in -1..1) {
-			for (y in -1..1) {
-				for (z in -1..1) {
-					val relative = block.getRelative(x, y, z)
-					if (relative == block) continue
-					if (relative.state is ShulkerBox) {
-						event.player.sendActionBar("${RED}Cargo crates cannot be placed adjacently!")
-						return
-					}
-				}
-			}
 		}
 
 		event.isCancelled = false
 		event.player.successAction("Placed ${deserializeComponent(event.itemInHand.displayName().plainText(), LegacyComponentSerializer.legacySection()).plainText()}")
+	}
+
+	/** Shared by player placement and the Jump Freighter loader to preserve the global crate rules. */
+	fun validateCargoCratePlacement(against: Block, crateBlock: Block): String? {
+		val direction = against.getFace(crateBlock)
+		if (against.type != CRATE_HOLDER || direction == null || (against.state.blockData as Directional).facing != direction) {
+			return "You can only place cargo crates against retracted sticky piston heads!"
+		}
+
+		for (i in 1..MIN_FREE_SPACE) {
+			if (crateBlock.getRelative(direction, i).type != Material.AIR) {
+				return "Must be at least $MIN_FREE_SPACE block(s) of space beyond the crate!"
+			}
+		}
+
+		for (x in -1..1) for (y in -1..1) for (z in -1..1) {
+			val relative = crateBlock.getRelative(x, y, z)
+			if (relative != crateBlock && relative.state is ShulkerBox) {
+				return "Cargo crates cannot be placed adjacently!"
+			}
+		}
+		return null
 	}
 
 	//region Piston State Change Crate Popping

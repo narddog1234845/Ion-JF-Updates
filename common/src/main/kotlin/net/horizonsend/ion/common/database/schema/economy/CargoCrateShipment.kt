@@ -7,11 +7,14 @@ import net.horizonsend.ion.common.database.objId
 import net.horizonsend.ion.common.database.schema.misc.SLPlayerId
 import net.horizonsend.ion.common.database.schema.nations.Territory
 import org.litote.kmongo.and
+import org.litote.kmongo.addToSet
+import org.litote.kmongo.combine
 import org.litote.kmongo.ensureIndex
 import org.litote.kmongo.ensureUniqueIndex
 import org.litote.kmongo.eq
 import org.litote.kmongo.gte
 import org.litote.kmongo.inc
+import org.litote.kmongo.deleteOneById
 import java.util.Date
 import java.util.concurrent.TimeUnit
 
@@ -29,7 +32,9 @@ CargoCrateShipment(
     var soldCrates: Int,
     val totalCrates: Int,
     val crateCost: Double,
-    val crateRevenue: Double
+	val crateRevenue: Double,
+	var forfeitedCrates: Int = 0,
+	var forfeitureOperations: MutableSet<String> = mutableSetOf()
 ) : DbObject {
 	companion object : OidDbObjectCompanion<CargoCrateShipment>(CargoCrateShipment::class, setup = {
 		ensureUniqueIndex(CargoCrateShipment::itemStoredId)
@@ -56,8 +61,54 @@ CargoCrateShipment(
 			return id
 		}
 
-		fun addSold(itemId: String, amount: Int) {
-			col.updateOne(CargoCrateShipment::itemStoredId eq itemId, inc(CargoCrateShipment::soldCrates, amount))
+		fun addSold(itemId: String, amount: Int): Boolean {
+			if (amount <= 0) return false
+			repeat(3) {
+				val shipment = getByItemId(itemId) ?: return false
+				if (shipment.soldCrates + shipment.forfeitedCrates + amount > shipment.totalCrates) return false
+				if (col.updateOne(
+						and(
+							CargoCrateShipment::itemStoredId eq itemId,
+							CargoCrateShipment::soldCrates eq shipment.soldCrates,
+							CargoCrateShipment::forfeitedCrates eq shipment.forfeitedCrates
+						),
+						inc(CargoCrateShipment::soldCrates, amount)
+					).modifiedCount == 1L) return true
+			}
+			return false
+		}
+
+		fun removeSold(itemId: String, amount: Int) {
+			if (amount <= 0) return
+			col.updateOne(
+				and(CargoCrateShipment::itemStoredId eq itemId, CargoCrateShipment::soldCrates gte amount),
+				inc(CargoCrateShipment::soldCrates, -amount)
+			)
+		}
+
+		fun forfeitOnce(itemId: String, amount: Int, operationId: String): Boolean {
+			if (amount <= 0) return true
+			repeat(3) {
+				val shipment = getByItemId(itemId) ?: return false
+				if (operationId in shipment.forfeitureOperations) return true
+				if (shipment.soldCrates + shipment.forfeitedCrates + amount > shipment.totalCrates) return false
+				if (col.updateOne(
+						and(
+							CargoCrateShipment::itemStoredId eq itemId,
+							CargoCrateShipment::soldCrates eq shipment.soldCrates,
+							CargoCrateShipment::forfeitedCrates eq shipment.forfeitedCrates
+						),
+						combine(
+							inc(CargoCrateShipment::forfeitedCrates, amount),
+							addToSet(CargoCrateShipment::forfeitureOperations, operationId)
+						)
+					).modifiedCount == 1L) return true
+			}
+			return false
+		}
+
+		fun delete(id: Oid<CargoCrateShipment>) {
+			col.deleteOneById(id)
 		}
 
 		fun getByItemId(itemStoredId: String): CargoCrateShipment? {

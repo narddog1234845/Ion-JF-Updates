@@ -107,6 +107,7 @@ import net.horizonsend.ion.server.features.multiblock.type.starship.HornMultiblo
 import net.horizonsend.ion.server.features.multiblock.type.starship.IndustrialInvulnerabilityUnitMultiblock
 import net.horizonsend.ion.server.features.multiblock.type.starship.LandingGearMultiblock
 import net.horizonsend.ion.server.features.multiblock.type.starship.OdometerMultiblock
+import net.horizonsend.ion.server.features.multiblock.type.starship.CargoPlacerMultiblock
 import net.horizonsend.ion.server.features.multiblock.type.starship.weapon.heavy.checklist.BargeReactorMultiBlock
 import net.horizonsend.ion.server.features.multiblock.type.starship.weapon.heavy.checklist.BattleCruiserReactorMultiblock
 import net.horizonsend.ion.server.features.multiblock.type.starship.weapon.heavy.checklist.CruiserReactorMultiblock
@@ -467,6 +468,7 @@ object MultiblockRegistration : IonServerComponent() {
 		registerMultiblock(IndustrialInvulnerabilityUnitMultiblock)
 
 		registerMultiblock(OdometerMultiblock)
+		registerMultiblock(CargoPlacerMultiblock)
 		registerMultiblock(LandingGearMultiblock)
 		registerMultiblock(MagazineMultiblock)
 		registerMultiblock(MagazineMultiblockMirrored)

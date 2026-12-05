@@ -13,6 +13,7 @@ import net.horizonsend.ion.common.database.schema.economy.BazaarItem
 import net.horizonsend.ion.common.database.schema.economy.BazaarOrder
 import net.horizonsend.ion.common.database.schema.economy.CargoCrate
 import net.horizonsend.ion.common.database.schema.economy.CargoCrateShipment
+import net.horizonsend.ion.common.database.schema.economy.JumpFreighterCargoOperation
 import net.horizonsend.ion.common.database.schema.economy.ChestShop
 import net.horizonsend.ion.common.database.schema.economy.CityNPC
 import net.horizonsend.ion.common.database.schema.economy.CollectedItem
@@ -159,6 +160,7 @@ object DBManager : IonComponent() {
 		// economy
 		CargoCrate.init()
 		CargoCrateShipment.init()
+		JumpFreighterCargoOperation.init()
 		CityNPC.init()
 		UniversalNPC.init()
 		CollectedItem.init()
