@@ -39,6 +39,7 @@ import net.horizonsend.ion.server.features.space.Space
 import net.horizonsend.ion.server.features.starship.StarshipType
 import net.horizonsend.ion.server.features.starship.TypeCategory
 import net.horizonsend.ion.server.features.starship.active.ActiveControlledStarship
+import net.horizonsend.ion.server.features.starship.active.ActiveStarships
 import net.horizonsend.ion.server.features.world.IonWorld
 import net.horizonsend.ion.server.features.world.IonWorld.Companion.ion
 import net.horizonsend.ion.server.gui.invui.misc.util.input.TextInputMenu.Companion.openInputMenu
@@ -50,6 +51,7 @@ import net.horizonsend.ion.server.miscellaneous.utils.Notify
 import net.horizonsend.ion.server.miscellaneous.utils.SLTextStyle
 import net.horizonsend.ion.server.miscellaneous.utils.Tasks
 import net.horizonsend.ion.server.miscellaneous.utils.VAULT_ECO
+import net.horizonsend.ion.server.miscellaneous.utils.findVaultEconomy
 import net.horizonsend.ion.server.miscellaneous.utils.action
 import net.horizonsend.ion.server.miscellaneous.utils.aqua
 import net.horizonsend.ion.server.miscellaneous.utils.bold
@@ -91,9 +93,7 @@ import java.util.Date
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import kotlin.math.min
 import kotlin.math.roundToInt
-import kotlin.math.sqrt
 
 object ShipmentManager : IonServerComponent() {
 	data class CargoImportSource(val item: () -> ItemStack?, val removeAfterImport: () -> Boolean)
@@ -200,6 +200,7 @@ object ShipmentManager : IonServerComponent() {
 		canContinue: () -> Boolean = { true },
 		callback: (JumpFreighterImportSession?) -> Unit
 	) {
+		if (getCargoEconomy(player) == null) return callback(null)
 		val detected = runCatching { sources.mapNotNull { source -> source.item()?.let(::getShipmentItemId) }.toSet() }
 			.getOrElse {
 				log.error("Unable to inspect Jump Freighter cargo slots before import", it)
@@ -400,19 +401,20 @@ object ShipmentManager : IonServerComponent() {
 	}
 
 	private fun openAmountPrompt(player: Player, shipment: UnclaimedShipment, ship: ActiveControlledStarship?) {
-		val capacity = if (ship != null) {
-			JumpFreighterCargoAutomation.availableSlotCount(ship)
+		val freighter = ship ?: ActiveStarships.findByPilot(player)?.takeIf { it.type == StarshipType.JUMP_FREIGHTER }
+		val capacity = if (freighter != null) {
+			JumpFreighterCargoAutomation.availableSlotCount(freighter)
 		} else {
 			StarshipType.entries
 				.filter { it.canUse(player) && it.typeCategory == TypeCategory.TRADE_SHIP }
-				.maxOfOrNull { (min(0.015 * it.maxSize, sqrt(it.maxSize.toDouble())) * it.crateLimitMultiplier).toInt() } ?: 0
+				.maxOfOrNull { it.cargoCapacity(it.maxSize) } ?: 0
 		}
 
 		val range = shipmentQuantityRange(
 			balancing.generator.minShipmentSize,
 			balancing.generator.maxShipmentSize,
 			capacity,
-			useFullCapacity = ship?.type == StarshipType.JUMP_FREIGHTER
+			useFullCapacity = freighter != null
 		)
 		if (range.isEmpty()) {
 			player.userError(if (ship == null) "You can't carry the minimum quantity for this shipment." else "This ship does not have enough empty cargo slots for this shipment.")
@@ -424,18 +426,15 @@ object ShipmentManager : IonServerComponent() {
 			description = "Between ${range.first} and ${range.last}".toComponent(),
 			inputValidator = ShipmentQuantityValidator(range)
 		) { _, result ->
-			if (result is ValidatorResult.ValidatorSuccessSingleEntry) giveShipment(player, shipment, result.result, ship)
+			if (result is ValidatorResult.ValidatorSuccessSingleEntry) giveShipment(player, shipment, result.result, freighter, automated = ship != null)
 		}
 	}
 
-	private fun giveShipment(player: Player, shipment: UnclaimedShipment, count: Int, ship: ActiveControlledStarship?) {
+	private fun giveShipment(player: Player, shipment: UnclaimedShipment, count: Int, ship: ActiveControlledStarship?, automated: Boolean) {
 		Tasks.checkMainThread()
 		val origin = shipment.from.territoryId
 		val cost = getCost(shipment, count)
-		val economy = runCatching { VAULT_ECO }.getOrElse {
-			log.error("Cannot access the economy for cargo purchases", it)
-			return player.serverError("Cargo payments are temporarily unavailable.")
-		}
+		val economy = getCargoEconomy(player) ?: return
 
 		val affordable = runCatching { economy.has(player, cost) }.getOrElse {
 			log.error("Cannot check cargo purchase balance for ${player.uniqueId}", it)
@@ -445,9 +444,14 @@ object ShipmentManager : IonServerComponent() {
 
 		fun canFulfill(): Boolean {
 			if (!player.isOnline) return false
-			if (ship == null) return Regions.findFirstOf<RegionTerritory>(player.location)?.id == origin
-			return JumpFreighterCargoAutomation.validateExportContext(player, ship, shipment.from) &&
-				JumpFreighterCargoAutomation.canStartLoading(player, ship, count)
+			if (automated) {
+				checkNotNull(ship)
+				return JumpFreighterCargoAutomation.validateExportContext(player, ship, shipment.from) &&
+					JumpFreighterCargoAutomation.canStartLoading(player, ship, count)
+			}
+			if (Regions.findFirstOf<RegionTerritory>(player.location)?.id != origin) return false
+			return ship == null || (ActiveStarships.findByPilot(player) === ship &&
+				JumpFreighterCargoAutomation.canBuyManualCargo(ship, count))
 		}
 		if (!canFulfill()) return player.userError("This shipment cannot be purchased here with the current cargo capacity.")
 
@@ -496,6 +500,12 @@ object ShipmentManager : IonServerComponent() {
 				}
 				if (item == null) return@sync cancel("Your location or available cargo slots changed. You were not charged.")
 
+				val stillAffordable = runCatching { economy.has(player, cost) }.getOrElse {
+					log.error("Cannot recheck balance for cargo shipment $id", it)
+					return@sync cancel("Cargo payments are temporarily unavailable.")
+				}
+				if (!stillAffordable) return@sync cancel("You can't afford that shipment! It costs ${cost.toCreditsString()}")
+
 				val payment = runCatching { economy.withdrawPlayer(player, cost) }.getOrElse {
 					log.error("Unknown payment outcome for cargo shipment $id, player $playerId, amount $cost", it)
 					return@sync cancel("The payment could not be confirmed. Please contact staff.", release = false)
@@ -504,7 +514,7 @@ object ShipmentManager : IonServerComponent() {
 					return@sync cancel("Payment failed. The shipment was not purchased.")
 				}
 
-				if (ship == null) {
+				if (!automated) {
 					reservation.complete(claim)
 					spawnCrateItems(player, item, count)
 					sendAcceptedMessages(shipment, player, count)
@@ -522,7 +532,7 @@ object ShipmentManager : IonServerComponent() {
 				}
 
 				val started = runCatching {
-					JumpFreighterCargoAutomation.beginLoading(player, ship, item, count) { persisted ->
+					JumpFreighterCargoAutomation.beginLoading(player, checkNotNull(ship), item, count) { persisted ->
 						if (!persisted) {
 							cancelPaidPurchase()
 						} else {
@@ -535,6 +545,11 @@ object ShipmentManager : IonServerComponent() {
 			}
 		}
 	}
+
+	private fun getCargoEconomy(player: Player) = runCatching { findVaultEconomy() }
+		.onFailure { log.error("Cannot access the Vault economy for cargo trade", it) }
+		.getOrNull()
+		.also { if (it == null) player.serverError("Cargo payments are unavailable. Ask staff to check the Vault economy provider.") }
 
 	private fun getCost(shipment: UnclaimedShipment, count: Int) = shipment.crateCost * count
 
@@ -571,6 +586,7 @@ object ShipmentManager : IonServerComponent() {
 	 * Goes through all crates in inventory and processes them and sells them.
 	 */
 	fun onImport(player: Player, city: TradeCityData) {
+		val economy = getCargoEconomy(player) ?: return
 		/* a set of all the shipment ids present in the items.
 		* it is a set rather than a list to limit it to one entry per shipment id */
 		val detectedShipments: Set<String> = player.inventory.asSequence().filterNotNull()
@@ -731,7 +747,7 @@ object ShipmentManager : IonServerComponent() {
 				if (totalRevenue > 0) {
 					player msg "&1Revenue from all updated shipments, after tax: " +
 						"&b${totalRevenue.toCreditsString()} &8(&c${tax.toCreditsString()} tax&8)"
-					VAULT_ECO.depositPlayer(player, totalRevenue)
+					economy.depositPlayer(player, totalRevenue)
 					giveSettlementProfit(player.name, city, tax)
 				}
 			}

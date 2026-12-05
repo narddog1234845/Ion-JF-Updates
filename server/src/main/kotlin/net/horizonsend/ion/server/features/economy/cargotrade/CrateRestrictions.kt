@@ -12,6 +12,8 @@ import net.horizonsend.ion.server.features.starship.active.ActiveStarships
 import net.horizonsend.ion.server.features.starship.event.StarshipPilotedEvent
 import net.horizonsend.ion.server.features.starship.event.movement.StarshipTranslateEvent
 import net.horizonsend.ion.server.miscellaneous.utils.action
+import net.horizonsend.ion.server.miscellaneous.utils.getBlockTypeSafe
+import net.horizonsend.ion.server.miscellaneous.utils.isShulkerBox
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer
 import net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity
 import org.bukkit.ChatColor.GREEN
@@ -74,21 +76,31 @@ object CrateRestrictions : IonServerComponent() {
 	}
 
 	/** Shared by player placement and the Jump Freighter loader to preserve the global crate rules. */
-	fun validateCargoCratePlacement(against: Block, crateBlock: Block): String? {
+	fun validateCargoCratePlacement(against: Block, crateBlock: Block, loadedChunksOnly: Boolean = false): String? {
 		val direction = against.getFace(crateBlock)
 		if (against.type != CRATE_HOLDER || direction == null || (against.state.blockData as Directional).facing != direction) {
 			return "You can only place cargo crates against retracted sticky piston heads!"
 		}
 
 		for (i in 1..MIN_FREE_SPACE) {
-			if (crateBlock.getRelative(direction, i).type != Material.AIR) {
+			val x = direction.modX * i
+			val y = direction.modY * i
+			val z = direction.modZ * i
+			val type = if (loadedChunksOnly) {
+				getBlockTypeSafe(crateBlock.world, crateBlock.x + x, crateBlock.y + y, crateBlock.z + z)
+			} else crateBlock.getRelative(x, y, z).type
+			if (type != Material.AIR) {
 				return "Must be at least $MIN_FREE_SPACE block(s) of space beyond the crate!"
 			}
 		}
 
 		for (x in -1..1) for (y in -1..1) for (z in -1..1) {
-			val relative = crateBlock.getRelative(x, y, z)
-			if (relative != crateBlock && relative.state is ShulkerBox) {
+			if (x == 0 && y == 0 && z == 0) continue
+			val type = if (loadedChunksOnly) {
+				getBlockTypeSafe(crateBlock.world, crateBlock.x + x, crateBlock.y + y, crateBlock.z + z)
+					?: return "Cargo slot surroundings are not loaded."
+			} else crateBlock.getRelative(x, y, z).type
+			if (type.isShulkerBox) {
 				return "Cargo crates cannot be placed adjacently!"
 			}
 		}

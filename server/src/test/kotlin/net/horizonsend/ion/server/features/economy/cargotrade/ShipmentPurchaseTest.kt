@@ -1,5 +1,7 @@
 package net.horizonsend.ion.server.features.economy.cargotrade
 
+import net.horizonsend.ion.server.features.starship.remainingJumpFreighterCapacity
+import net.horizonsend.ion.server.features.starship.starshipCargoCapacity
 import net.horizonsend.ion.server.gui.invui.misc.util.input.validator.ValidatorResult
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -16,11 +18,32 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class ShipmentPurchaseTest {
 	@ParameterizedTest
-	@ValueSource(ints = [1, 10, 219, 220, 1200])
+	@ValueSource(ints = [1, 10, 219, 220, 500, 1000, 1200, 1251, 1252])
 	fun `automated Jump Freighter accepts quantities up to the slot count`(count: Int) {
-		val range = shipmentQuantityRange(1, 219, capacity = count, useFullCapacity = true)
+		val capacity = remainingJumpFreighterCapacity(count, loadedCrates = 0)
+		val range = shipmentQuantityRange(1, 219, capacity, useFullCapacity = true)
 		assertEquals(count, range.last)
 		assertEquals(ValidatorResult.ValidatorSuccessSingleEntry(count), ShipmentQuantityValidator(range).isValid(count.toString()))
+	}
+
+	@Test
+	fun `freighter manual and automated limits agree with ship detection`() {
+		assertEquals(1252, starshipCargoCapacity(24000, 7.0, isJumpFreighter = true))
+		assertEquals(1252, starshipCargoCapacity(32000, 7.0, isJumpFreighter = true))
+		assertEquals(104, starshipCargoCapacity(22000, 0.706, isJumpFreighter = false))
+		val manual = ShipmentQuantityValidator(shipmentQuantityRange(1, 219, remainingJumpFreighterCapacity(1500, 0), true))
+		assertEquals(ValidatorResult.ValidatorSuccessSingleEntry(1252), manual.isValid("1252"))
+		assertInstanceOf(ValidatorResult.FailureResult::class.java, manual.isValid("1253"))
+	}
+
+	@Test
+	fun `both occupied capacity and available slots constrain a partially loaded freighter`() {
+		assertEquals(252, remainingJumpFreighterCapacity(400, loadedCrates = 1000))
+		assertEquals(200, remainingJumpFreighterCapacity(200, loadedCrates = 1000))
+		assertEquals(0, remainingJumpFreighterCapacity(200, loadedCrates = 1252))
+		val validator = ShipmentQuantityValidator(1..remainingJumpFreighterCapacity(400, loadedCrates = 1000))
+		assertEquals(ValidatorResult.ValidatorSuccessSingleEntry(252), validator.isValid("252"))
+		assertInstanceOf(ValidatorResult.FailureResult::class.java, validator.isValid("253"))
 	}
 
 	@Test

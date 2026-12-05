@@ -129,7 +129,8 @@ object OptimizedMovement {
 	) {
 		val oldChunkMap = getChunkMap(oldPositionArray)
 		val newChunkMap = getChunkMap(newPositionArray)
-		val collisionChunkMap = getCollisionChunkMap(oldChunkMap, newChunkMap)
+		val sameWorld = currentWorld.uid == newWorld.uid
+		val collisionChunkMap = if (sameWorld) getCollisionChunkMap(oldChunkMap, newChunkMap) else newChunkMap
 
 		val n = oldPositionArray.size
 		val capturedStates = java.lang.reflect.Array.newInstance(BlockState::class.java, n) as Array<BlockState>
@@ -142,7 +143,11 @@ object OptimizedMovement {
 					return@syncBlocking
 				}
 
-				checkForCollision(newWorld, collisionChunkMap, chunkCache, hangars, oldPositionArray, newPositionArray)
+				// Resolve both worlds' heights and chunks before touching any blocks.
+				validateSections(currentWorld, oldChunkMap, chunkCache)
+				validateSections(newWorld, newChunkMap, chunkCache)
+				val destinationOwnedBlocks = if (sameWorld) oldPositionArray else longArrayOf()
+				checkForCollision(newWorld, collisionChunkMap, chunkCache, hangars, destinationOwnedBlocks, newPositionArray)
 
 				processOldBlocks(
 					oldChunkMap,
@@ -173,6 +178,17 @@ object OptimizedMovement {
 		}
 	}
 
+	private fun validateSections(world: World, chunks: ChunkMap, chunkCache: ChunkCache) {
+		for ((chunkKey, sections) in chunks) {
+			val chunk = getNMSChunk(world, chunkKey, chunkCache)
+			for (sectionY in sections.keys) {
+				if (chunk.getSectionIndexFromSectionY(sectionY) !in chunk.sections.indices) {
+					throw StarshipMovementException("Ship blocks are outside the height of ${world.name}.")
+				}
+			}
+		}
+	}
+
 	/**
 	 * Validates destination positions that are not already occupied by the moving ship.
 	 *
@@ -196,7 +212,7 @@ object OptimizedMovement {
 			val nmsChunk = getNMSChunk(world, chunkKey, chunkCache)
 
 			for ((sectionKey, positionMap) in sectionMap) {
-				val section = nmsChunk.sections[sectionKey]
+				val section = nmsChunk.getSection(nmsChunk.getSectionIndexFromSectionY(sectionKey))
 
 				for ((blockKey, index) in positionMap) {
 					check(newPositionArray[index] == blockKey)
@@ -212,6 +228,7 @@ object OptimizedMovement {
 					val blockData = section.getBlockState(localX, localY, localZ)
 
 					if (!passThroughBlocks.contains(blockData)) {
+						if (blockData.hasBlockEntity()) throw StarshipBlockedException(Vec3i(x, y, z), blockData)
 						if (!isHangar(blockData) && !BlockingBypass.objectIsSmallEnough(oldPositionArray, blockKey, world)) {
 							throw StarshipBlockedException(Vec3i(x, y, z), blockData)
 						}
@@ -295,7 +312,8 @@ object OptimizedMovement {
 			relightChunks.add(nmsChunk.pos)
 
 			for ((sectionKey, positionMap) in sectionMap) {
-				val section = nmsChunk.getSection(sectionKey)
+				val sectionIndex = nmsChunk.getSectionIndexFromSectionY(sectionKey)
+				val section = nmsChunk.getSection(sectionIndex)
 
 				for ((blockKey, index) in positionMap) {
 					val x = blockKeyX(blockKey)
@@ -314,7 +332,7 @@ object OptimizedMovement {
 						processOldTile(blockPos, nmsChunk, capturedTiles, index)
 					}
 
-					pseudoBlockChanged(nmsChunk, sectionKey, blockPos)
+					pseudoBlockChanged(nmsChunk, sectionIndex, blockPos)
 
 					// The "POI data mismatch" error may originate from this part of the code (along with the similar
 					// section in processNewBlocks()). Claude says that it was because sendBlockUpdated() was called
@@ -371,7 +389,8 @@ object OptimizedMovement {
 			relightChunks.add(nmsChunk.pos)
 
 			for ((sectionKey, positionMap) in sectionMap) {
-				val section = nmsChunk.getSection(sectionKey)
+				val sectionIndex = nmsChunk.getSectionIndexFromSectionY(sectionKey)
+				val section = nmsChunk.getSection(sectionIndex)
 
 				for ((blockKey, index) in positionMap) {
 					val x = blockKeyX(blockKey)
@@ -386,7 +405,7 @@ object OptimizedMovement {
 					val data = blockDataTransform(capturedStates[index])
 
 					val blockPos = BlockPos(x, y, z)
-					pseudoBlockChanged(nmsChunk, sectionKey, blockPos)
+					pseudoBlockChanged(nmsChunk, sectionIndex, blockPos)
 
 					section.setBlockState(localX, localY, localZ, data, false)
 					PoiTypes.forState(data).ifPresent { poiTypeHolder ->

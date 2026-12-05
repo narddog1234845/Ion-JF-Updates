@@ -36,7 +36,6 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.math.ceil
 import kotlin.math.min
-import kotlin.math.sqrt
 
 object StarshipDetection : IonServerComponent() {
 	const val OVERSIZE_MODIFIER = 1.1
@@ -241,7 +240,7 @@ object StarshipDetection : IonServerComponent() {
 			)
 		}
 
-		val maxCrates: Int = (min(0.015 * size, sqrt(size.toDouble())) * type.crateLimitMultiplier).toInt()
+		val maxCrates = type.cargoCapacity(size)
 
 		if (cargoCrates > maxCrates) {
 			throw DetectionFailedException(

@@ -50,7 +50,8 @@ object DeactivatedPlayerStarships : IonServerComponent() {
 
 	fun getInChunk(chunk: Chunk): List<StarshipData> {
 		synchronized(lock) {
-			return getCache(chunk.world).getInChunk(chunk)
+			// Paper loads spawn chunks before WorldLoadEvent finishes registering the ship cache.
+			return DEACTIVATED_SHIP_WORLD_CACHES[chunk.world]?.getInChunk(chunk).orEmpty()
 		}
 	}
 
@@ -202,6 +203,7 @@ object DeactivatedPlayerStarships : IonServerComponent() {
 
 		listen<WorldLoadEvent> { event ->
 			load(event.world)
+			event.world.loadedChunks.forEach(::checkChunkShipLocks)
 		}
 
 		listen<WorldUnloadEvent> { event ->
@@ -209,13 +211,16 @@ object DeactivatedPlayerStarships : IonServerComponent() {
 		}
 
 		listen<ChunkLoadEvent> { event ->
-			for (starshipData in getInChunk(event.chunk)) {
-				if (starshipData !is PlayerStarshipData) continue
+			checkChunkShipLocks(event.chunk)
+		}
+	}
 
-				Tasks.async {
-					val slPlayer = SLPlayer[starshipData.captain] ?: return@async
-					if (isInactive(slPlayer.lastSeen)) starshipData.isLockEnabled = false
-				}
+	private fun checkChunkShipLocks(chunk: Chunk) {
+		for (starshipData in getInChunk(chunk)) {
+			if (starshipData !is PlayerStarshipData) continue
+			Tasks.async {
+				val slPlayer = SLPlayer[starshipData.captain] ?: return@async
+				if (isInactive(slPlayer.lastSeen)) starshipData.isLockEnabled = false
 			}
 		}
 	}

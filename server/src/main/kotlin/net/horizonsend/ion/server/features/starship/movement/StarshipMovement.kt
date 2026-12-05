@@ -73,12 +73,17 @@ abstract class StarshipMovement(val starship: ActiveStarship) : TranslationAcces
 		}
 
 		var ignoreYMovement = false
+		if (world1.uid != world2.uid &&
+			(displaceY(starship.min.y) < maxOf(0, world2.minHeight) || displaceY(starship.max.y) >= world2.maxHeight)
+		) {
+			throw StarshipOutOfBoundsException("Ship blocks are outside the height of ${world2.name}.")
+		}
 
 		if (displaceY(starship.min.y) < 0) {
 			ignoreYMovement = true
 		}
 
-		if (displaceY(starship.max.y) >= world1.maxHeight) {
+		if (world1.uid == world2.uid && displaceY(starship.max.y) >= world1.maxHeight) {
 			if (playerShip.type != StarshipType.SPEEDER && exitPlanet(world1, playerShip)) {
 				starship.information("Exiting Planet")
 				return

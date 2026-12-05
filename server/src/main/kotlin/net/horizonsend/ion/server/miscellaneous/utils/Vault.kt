@@ -4,8 +4,13 @@ import net.milkbowl.vault.economy.Economy
 import org.bukkit.Bukkit
 import org.bukkit.OfflinePlayer
 
-/** Registered vault economy service */
-val VAULT_ECO: Economy = Bukkit.getServer().servicesManager.getRegistration(Economy::class.java)!!.provider
+/** Vault is optional on servers without an economy. Look up the current provider on demand. */
+fun findVaultEconomy(): Economy? {
+	if (!Bukkit.getPluginManager().isPluginEnabled("Vault")) return null
+	return Bukkit.getServicesManager().getRegistration(Economy::class.java)?.provider?.takeIf { it.isEnabled }
+}
+
+val VAULT_ECO: Economy get() = checkNotNull(findVaultEconomy()) { "No enabled Vault economy provider is registered." }
 
 fun OfflinePlayer.getMoneyBalance(): Double = VAULT_ECO.getBalance(this)
 

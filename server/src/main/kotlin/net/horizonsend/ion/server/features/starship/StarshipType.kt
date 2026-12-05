@@ -1375,6 +1375,8 @@ enum class StarshipType(
 
 	val balancing get() = balancingSupplier.get()
 
+	fun cargoCapacity(shipSize: Int): Int = starshipCargoCapacity(shipSize, crateLimitMultiplier, this == JUMP_FREIGHTER)
+
 	val textColor = TextColor.fromHexString(color)!!
 
 	val displayNameMiniMessage: String get() = "<$color>$displayName</$color>"

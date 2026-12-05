@@ -415,6 +415,8 @@ class Starship(
 	val accel: Vector get() = forecast(this, System.currentTimeMillis(), 2)
 
 	var isMoving: Boolean = false; private set
+	private val queuedMovements = java.util.concurrent.atomic.AtomicInteger()
+	val hasPendingMovement: Boolean get() = queuedMovements.get() > 0
 
 	fun moveAsync(movement: StarshipMovement): CompletableFuture<Boolean> {
 		if (!ActiveStarships.isActive(this)) {
@@ -429,16 +431,27 @@ class Starship(
 			else -> error("Unrecognized movement type ${movement.javaClass.name}")
 		}
 
-		if (!event.callEvent()) {
-			return CompletableFuture.completedFuture(false)
-		}
-
 		val future = CompletableFuture<Boolean>()
-		Tasks.async {
-			val result = executeMovement(movement, pilot)
-			future.complete(result)
-			controller.onMove(movement)
-			subsystems.forEach { runCatching { it.onMovement(movement, result) } }
+		queuedMovements.incrementAndGet()
+		try {
+			if (!event.callEvent()) {
+				queuedMovements.decrementAndGet()
+				return CompletableFuture.completedFuture(false)
+			}
+
+			Tasks.async {
+				val result = try {
+					executeMovement(movement, pilot)
+				} finally {
+					queuedMovements.decrementAndGet()
+				}
+				future.complete(result)
+				controller.onMove(movement)
+				subsystems.forEach { runCatching { it.onMovement(movement, result) } }
+			}
+		} catch (exception: Exception) {
+			queuedMovements.decrementAndGet()
+			throw exception
 		}
 
 		return future

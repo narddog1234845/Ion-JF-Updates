@@ -15,6 +15,7 @@ import net.horizonsend.ion.server.features.cache.trade.CargoCrates
 import net.horizonsend.ion.server.features.economy.cargotrade.ShipmentManager.getShipmentItemId
 import net.horizonsend.ion.server.features.gui.GuiText
 import net.horizonsend.ion.server.features.starship.StarshipType
+import net.horizonsend.ion.server.features.starship.remainingJumpFreighterCapacity
 import net.horizonsend.ion.server.features.starship.active.ActiveStarship
 import net.horizonsend.ion.server.features.starship.active.ActiveStarships
 import net.horizonsend.ion.server.features.starship.active.ActiveControlledStarship
@@ -35,6 +36,7 @@ import net.horizonsend.ion.server.miscellaneous.utils.coordinates.Vec3i
 import net.horizonsend.ion.server.miscellaneous.utils.coordinates.blockKey
 import net.horizonsend.ion.server.miscellaneous.utils.getBlockIfLoaded
 import net.horizonsend.ion.server.miscellaneous.utils.getBlockTypeSafe
+import net.horizonsend.ion.server.miscellaneous.utils.isShulkerBox
 import net.horizonsend.ion.server.miscellaneous.utils.slPlayerId
 import net.kyori.adventure.text.Component.text
 import net.kyori.adventure.text.Component.empty
@@ -65,7 +67,7 @@ import java.util.Base64
 object JumpFreighterCargoAutomation : IonServerComponent() {
 	private const val NPC_RANGE_SQUARED = 200.0 * 200.0
 	private const val NANOS_PER_CRATE = (1_000_000_000L + 5L) / 6L
-	private val SUPPORTED_SHIP_TYPES = setOf(StarshipType.JUMP_FREIGHTER, StarshipType.TESTINGSHIP, StarshipType.UNIDENTIFIEDSHIP)
+	private val SUPPORTED_SHIP_TYPES = setOf(StarshipType.JUMP_FREIGHTER)
 	private val ACTIVE_STATUSES = setOf(OperationStatus.LOADING, OperationStatus.UNLOADING)
 	private val ACTIVE_STATUS_NAMES = ACTIVE_STATUSES.mapTo(mutableSetOf()) { it.name }
 	private val integrations = ConcurrentHashMap<Oid<*>, CargoIntegration>()
@@ -213,7 +215,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 			if (piston.isExtended) return@iterateBlocks
 			val facing = piston.facing
 			val crate = Vec3i(x + facing.modX, y + facing.modY, z + facing.modZ)
-			if (crate.y !in world.minHeight until world.maxHeight || !world.isChunkLoaded(crate.x shr 4, crate.z shr 4)) return@iterateBlocks
+			if (crate.y !in 0 until world.maxHeight || !world.isChunkLoaded(crate.x shr 4, crate.z shr 4)) return@iterateBlocks
 			add(CargoSlot(Vec3i(x, y, z), crate, facing))
 		}
 	}
@@ -253,15 +255,37 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 	fun operationState(ship: ActiveControlledStarship): CargoOperationSnapshot? = operations[ship.dataId as Oid<*>]
 
 	fun cargoSlots(ship: ActiveControlledStarship): List<CargoSlot> =
-		integrations[ship.dataId as Oid<*>]?.slots()?.distinctBy(::encodeSlot).orEmpty()
+		if (ship.type == StarshipType.JUMP_FREIGHTER) {
+			(integrations[ship.dataId]?.slots()?.distinctBy(::encodeSlot) ?: discoverShipSlots(ship))
+		} else emptyList()
 
-	fun availableSlotCount(ship: ActiveControlledStarship): Int = reserveNonAdjacentSlots(emptyValidSlots(ship, cargoSlots(ship)), Int.MAX_VALUE).size
+	fun availableSlotCount(ship: ActiveControlledStarship): Int {
+		if (ship.type != StarshipType.JUMP_FREIGHTER || ship.hasPendingMovement || ship.isTeleporting) return 0
+		return availableSlots(ship, ship.type.cargoCapacity(ship.initialBlockCount)).size
+	}
+
+	fun canBuyManualCargo(ship: ActiveControlledStarship, count: Int): Boolean =
+		count > 0 && !isOperationActive(ship) && count <= availableSlotCount(ship)
+
+	private fun availableSlots(ship: ActiveControlledStarship, requested: Int): List<CargoSlot> {
+		var loadedCrates = 0
+		var allBlocksLoaded = true
+		ship.iterateBlocks { x, y, z ->
+			val type = getBlockTypeSafe(ship.world, x, y, z)
+			if (type == null) allBlocksLoaded = false
+			else if (type.isShulkerBox) loadedCrates++
+		}
+		if (!allBlocksLoaded) return emptyList()
+		val limit = remainingJumpFreighterCapacity(requested, loadedCrates)
+		if (limit == 0) return emptyList()
+		return reserveNonAdjacentSlots(emptyValidSlots(ship, cargoSlots(ship)), limit)
+	}
 
 	fun canStartLoading(player: Player, ship: ActiveControlledStarship, count: Int): Boolean {
 		val key = ship.dataId as Oid<*>
-		if (count <= 0 || !validateAccess(player, ship) || key in pendingOperations || operations[key]?.status in ACTIVE_STATUSES || operationStates[key]?.status in ACTIVE_STATUS_NAMES) return false
+		if (count <= 0 || ship.hasPendingMovement || ship.isTeleporting || !validateAccess(player, ship) || key in pendingOperations || operations[key]?.status in ACTIVE_STATUSES || operationStates[key]?.status in ACTIVE_STATUS_NAMES) return false
 		if (integrations[key]?.sign() == null) return false
-		return reserveNonAdjacentSlots(emptyValidSlots(ship, cargoSlots(ship)), count).size >= count
+		return availableSlots(ship, count).size == count
 	}
 
 	fun validateExportContext(player: Player, ship: ActiveControlledStarship, city: TradeCityData): Boolean {
@@ -276,7 +300,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 
 		val key = ship.dataId as Oid<*>
 		val integration = integrations[key] ?: return false
-		val slots = reserveNonAdjacentSlots(emptyValidSlots(ship, cargoSlots(ship)), count)
+		val slots = availableSlots(ship, count)
 		if (slots.size != count) return false
 		val items = listOf(crateItem.clone())
 		val now = System.currentTimeMillis()
@@ -439,8 +463,9 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 
 	private fun nearbyCity(player: Player, type: CityNPC.Type): TradeCityData? = findNearbyNpc(player, type)
 
-	private fun importerAvailable(city: TradeCityData, worldId: java.util.UUID): Boolean = CityNPCs.manager.allNPCs().any { npc ->
-		if (CityNPCs.getCityNpcType(npc) != CityNPC.Type.IMPORTER || !npc.isSpawned || npc.entity.world.uid != worldId) return@any false
+	private fun importerAvailable(city: TradeCityData, player: Player): Boolean = CityNPCs.manager.allNPCs().any { npc ->
+		if (!player.isOnline || CityNPCs.getCityNpcType(npc) != CityNPC.Type.IMPORTER || !npc.isSpawned || npc.entity.world != player.world) return@any false
+		if (npc.entity.location.distanceSquared(player.location) > NPC_RANGE_SQUARED) return@any false
 		val territory = net.horizonsend.ion.server.features.nations.region.Regions
 			.findFirstOf<net.horizonsend.ion.server.features.nations.region.types.RegionTerritory>(npc.storedLocation)
 		territory?.id == city.territoryId
@@ -448,7 +473,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 
 	private fun startUnloading(player: Player, ship: ActiveControlledStarship, integration: CargoIntegration, importer: TradeCityData): Boolean {
 		val key = ship.dataId as Oid<*>
-		if (operations[key]?.status in ACTIVE_STATUSES || operationStates[key]?.status in ACTIVE_STATUS_NAMES || !pendingOperations.add(key)) return false
+		if (ship.hasPendingMovement || ship.isTeleporting || operations[key]?.status in ACTIVE_STATUSES || operationStates[key]?.status in ACTIVE_STATUS_NAMES || !pendingOperations.add(key)) return false
 		val candidates = cargoSlots(ship).mapNotNull { slot ->
 			if (!ship.contains(slot.crate.x, slot.crate.y, slot.crate.z)) return@mapNotNull null
 			if (!occupiedSlotValid(ship, slot)) return@mapNotNull null
@@ -465,19 +490,20 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 			ShipmentManager.CargoImportSource(
 				item = { readCrate(ship, slot)?.takeIf { occupiedSlotValid(ship, slot) && getShipmentItemId(it) == id } },
 				removeAfterImport = {
+					Tasks.checkMainThread()
 					val current = readCrate(ship, slot)
-					if (current == null || !occupiedSlotValid(ship, slot) || getShipmentItemId(current) != id) false
+					val crateBlock = blockAt(ship, slot.crate)
+					if (ship.hasPendingMovement || crateBlock == null || current == null || !occupiedSlotValid(ship, slot) || getShipmentItemId(current) != id) false
 					else {
-						blockAt(ship, slot.crate).setType(Material.AIR, false)
+						crateBlock.setType(Material.AIR, false)
 						ship.blocks.remove(blockKey(slot.crate.x, slot.crate.y, slot.crate.z))
 						true
 					}
 				}
 			)
 		}
-		val importerWorldId = player.world.uid
 		ShipmentManager.prepareJumpFreighterImport(player, importer, sources, canContinue = {
-			ActiveStarships[ship.dataId] === ship && integration.sign() != null && importerAvailable(importer, importerWorldId)
+			ActiveStarships[ship.dataId] === ship && player.world == ship.world && integration.sign() != null && importerAvailable(importer, player)
 		}) { session ->
 			if (key !in pendingOperations) return@prepareJumpFreighterImport
 			if (session == null || session.total == 0) {
@@ -515,37 +541,40 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 	}
 
 	private fun emptyValidSlots(ship: ActiveControlledStarship, slots: List<CargoSlot>): List<CargoSlot> = slots.filter { slot ->
-		val piston = blockAt(ship, slot.piston)
-		val crate = blockAt(ship, slot.crate)
+		val piston = blockAt(ship, slot.piston) ?: return@filter false
+		val crate = blockAt(ship, slot.crate) ?: return@filter false
 		val data = piston.blockData as? Piston
 		piston.type == Material.STICKY_PISTON && data != null && !data.isExtended && data.facing == slot.pistonFacing &&
 			piston.getRelative(slot.pistonFacing) == crate && crate.type.isAir &&
-			CrateRestrictions.validateCargoCratePlacement(piston, crate) == null
+			CrateRestrictions.validateCargoCratePlacement(piston, crate, loadedChunksOnly = true) == null
 	}
 
 	private fun occupiedSlotValid(ship: ActiveControlledStarship, slot: CargoSlot): Boolean {
-		val piston = blockAt(ship, slot.piston)
-		val crate = blockAt(ship, slot.crate)
+		val piston = blockAt(ship, slot.piston) ?: return false
+		val crate = blockAt(ship, slot.crate) ?: return false
 		val data = piston.blockData as? Piston
 		return piston.type == Material.STICKY_PISTON && data != null && !data.isExtended && data.facing == slot.pistonFacing &&
 			piston.getRelative(slot.pistonFacing) == crate && crate.state is ShulkerBox &&
-			CrateRestrictions.validateCargoCratePlacement(piston, crate) == null
+			CrateRestrictions.validateCargoCratePlacement(piston, crate, loadedChunksOnly = true) == null
 	}
 
 	private fun reserveNonAdjacentSlots(candidates: List<CargoSlot>, count: Int): List<CargoSlot> {
 		val selected = mutableListOf<CargoSlot>()
+		val reserved = HashSet<Vec3i>()
 		for (candidate in candidates) {
-			if (selected.any { areAdjacent(it.crate, candidate.crate) }) continue
+			if (candidate.crate in reserved) continue
 			selected += candidate
 			if (selected.size == count) break
+			val (x, y, z) = candidate.crate
+			for (dx in -1..1) for (dy in -1..1) for (dz in -1..1) {
+				reserved.add(Vec3i(x + dx, y + dy, z + dz))
+			}
 		}
 		return selected
 	}
 
-	private fun areAdjacent(a: Vec3i, b: Vec3i) =
-		kotlin.math.abs(a.x - b.x) <= 1 && kotlin.math.abs(a.y - b.y) <= 1 && kotlin.math.abs(a.z - b.z) <= 1
-
-	private fun blockAt(ship: ActiveControlledStarship, pos: Vec3i) = ship.world.getBlockAt(pos.x, pos.y, pos.z)
+	private fun blockAt(ship: ActiveControlledStarship, pos: Vec3i) =
+		getBlockIfLoaded(ship.world, pos.x, pos.y, pos.z)
 	private fun encodeSlot(slot: CargoSlot) = "${slot.piston.x},${slot.piston.y},${slot.piston.z}|${slot.crate.x},${slot.crate.y},${slot.crate.z}|${slot.pistonFacing.name}"
 	private fun decodeSlot(key: String): CargoSlot? = runCatching {
 		val (piston, crate, face) = key.split('|')
@@ -555,29 +584,35 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 	}.getOrNull()
 
 	private fun placeCrate(ship: ActiveControlledStarship, slot: CargoSlot, item: ItemStack): Boolean {
-		val crateBlock = blockAt(ship, slot.crate)
+		Tasks.checkMainThread()
+		if (ship.hasPendingMovement || !ship.contains(slot.piston.x, slot.piston.y, slot.piston.z)) return false
+		val crateBlock = blockAt(ship, slot.crate) ?: return false
 		if (!crateBlock.type.isAir || emptyValidSlots(ship, listOf(slot)).isEmpty()) return false
 		val meta = item.itemMeta as? BlockStateMeta ?: return false
 		val source = meta.blockState as? ShulkerBox ?: return false
 		if (CargoCrates[item] == null || getShipmentItemId(item) == null) return false
 		val data = item.type.createBlockData() as? Directional ?: return false
 		data.facing = slot.pistonFacing
-		crateBlock.setBlockData(data, false)
-		val target = crateBlock.state as? ShulkerBox ?: return false
-		target.snapshotInventory.contents = source.inventory.contents.map { it?.clone() }.toTypedArray()
-		target.customName(meta.displayName())
-		meta.persistentDataContainer.copyTo(target.persistentDataContainer, true)
-		source.persistentDataContainer.copyTo(target.persistentDataContainer, true)
-		if (!target.update(true, false)) {
-			crateBlock.setType(Material.AIR, false)
-			return false
+		val previous = crateBlock.state
+		var placed = false
+		try {
+			crateBlock.setBlockData(data, false)
+			val target = crateBlock.state as? ShulkerBox ?: return false
+			target.snapshotInventory.contents = source.inventory.contents.map { it?.clone() }.toTypedArray()
+			target.customName(meta.displayName())
+			meta.persistentDataContainer.copyTo(target.persistentDataContainer, true)
+			source.persistentDataContainer.copyTo(target.persistentDataContainer, true)
+			if (!target.update(false, false)) return false
+			ship.blocks.add(blockKey(slot.crate.x, slot.crate.y, slot.crate.z))
+			placed = true
+			return true
+		} finally {
+			if (!placed) previous.update(true, false)
 		}
-		ship.blocks.add(blockKey(slot.crate.x, slot.crate.y, slot.crate.z))
-		return true
 	}
 
 	private fun readCrate(ship: ActiveControlledStarship, slot: CargoSlot): ItemStack? {
-		val box = blockAt(ship, slot.crate).state as? ShulkerBox ?: return null
+		val box = blockAt(ship, slot.crate)?.state as? ShulkerBox ?: return null
 		if (CargoCrates[box] == null) return null
 		val stack = ItemStack(box.type)
 		val meta = stack.itemMeta as? BlockStateMeta ?: return null
