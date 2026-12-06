@@ -9,6 +9,8 @@ import net.horizonsend.ion.common.database.schema.starships.StarshipData
 import org.litote.kmongo.ensureUniqueIndex
 import org.litote.kmongo.eq
 import org.litote.kmongo.setValue
+import com.mongodb.client.model.UpdateOptions
+import org.litote.kmongo.combine
 
 /** Durable checkpoint for the current cargo operation of one player Jump Freighter. */
 data class JumpFreighterCargoOperation(
@@ -24,7 +26,10 @@ data class JumpFreighterCargoOperation(
 	var slotKeys: List<String> = emptyList(),
 	var queuedItems: List<String> = emptyList(),
 	var shipmentId: String? = null,
-	var destinationTerritory: String? = null
+	var destinationTerritory: String? = null,
+	val operationId: String = _id.toString(),
+	var pendingForfeiture: Boolean = false,
+	var unsettledDeliveries: Map<String, Int> = emptyMap()
 ) : DbObject {
 	companion object : OidDbObjectCompanion<JumpFreighterCargoOperation>(JumpFreighterCargoOperation::class, setup = {
 		ensureUniqueIndex(JumpFreighterCargoOperation::shipId)
@@ -33,24 +38,25 @@ data class JumpFreighterCargoOperation(
 			findOne(JumpFreighterCargoOperation::shipId eq ship)
 
 		fun save(state: JumpFreighterCargoOperation) {
-			val existing = getForShip(state.shipId)
-			if (existing == null) {
-				col.insertOne(state)
-				return
-			}
-			updateById(
-				existing._id,
-				setValue(JumpFreighterCargoOperation::owner, state.owner),
-				setValue(JumpFreighterCargoOperation::operationType, state.operationType),
-				setValue(JumpFreighterCargoOperation::status, state.status),
-				setValue(JumpFreighterCargoOperation::processed, state.processed),
-				setValue(JumpFreighterCargoOperation::total, state.total),
-				setValue(JumpFreighterCargoOperation::startedAtMillis, state.startedAtMillis),
-				setValue(JumpFreighterCargoOperation::updatedAtMillis, state.updatedAtMillis),
-				setValue(JumpFreighterCargoOperation::slotKeys, state.slotKeys),
-				setValue(JumpFreighterCargoOperation::queuedItems, state.queuedItems),
-				setValue(JumpFreighterCargoOperation::shipmentId, state.shipmentId),
-				setValue(JumpFreighterCargoOperation::destinationTerritory, state.destinationTerritory)
+			col.updateOne(
+				JumpFreighterCargoOperation::shipId eq state.shipId,
+				combine(
+					setValue(JumpFreighterCargoOperation::owner, state.owner),
+					setValue(JumpFreighterCargoOperation::operationType, state.operationType),
+					setValue(JumpFreighterCargoOperation::status, state.status),
+					setValue(JumpFreighterCargoOperation::processed, state.processed),
+					setValue(JumpFreighterCargoOperation::total, state.total),
+					setValue(JumpFreighterCargoOperation::startedAtMillis, state.startedAtMillis),
+					setValue(JumpFreighterCargoOperation::updatedAtMillis, state.updatedAtMillis),
+					setValue(JumpFreighterCargoOperation::slotKeys, state.slotKeys),
+					setValue(JumpFreighterCargoOperation::queuedItems, state.queuedItems),
+					setValue(JumpFreighterCargoOperation::shipmentId, state.shipmentId),
+					setValue(JumpFreighterCargoOperation::destinationTerritory, state.destinationTerritory),
+					setValue(JumpFreighterCargoOperation::operationId, state.operationId),
+					setValue(JumpFreighterCargoOperation::pendingForfeiture, state.pendingForfeiture),
+					setValue(JumpFreighterCargoOperation::unsettledDeliveries, state.unsettledDeliveries)
+				),
+				UpdateOptions().upsert(true)
 			)
 		}
 	}

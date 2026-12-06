@@ -1326,7 +1326,7 @@ enum class StarshipType(
 		menuItemRaw = { ItemStack(Material.MUD_BRICKS) },
 		typeCategory = TypeCategory.MISC,
 		color = "#d0e39d",
-		overridePermission = "ion.ships.eventship",
+		overridePermission = EVENT_SHIP_PERMISSION,
 		eventShip = true,
 		powerOverrider = 2.0,
 		sinkProvider = SinkProvider.SinkProviders.NO_REMOVAL,
@@ -1346,7 +1346,7 @@ enum class StarshipType(
 	menuItemRaw = { ItemStack(Material.WITHER_ROSE) },
 	typeCategory = TypeCategory.MISC,
 	color = "#d0e39d",
-	overridePermission = "ion.ships.eventship",
+	overridePermission = EVENT_SHIP_PERMISSION,
 	eventShip = true,
 	powerOverrider = 2.0,
 	sinkProvider = SinkProvider.SinkProviders.NO_REMOVAL,
@@ -1375,7 +1375,7 @@ enum class StarshipType(
 
 	val balancing get() = balancingSupplier.get()
 
-	fun cargoCapacity(shipSize: Int): Int = starshipCargoCapacity(shipSize, crateLimitMultiplier, this == JUMP_FREIGHTER)
+	fun cargoCapacity(shipSize: Int): Int = starshipCargoCapacity(shipSize, crateLimitMultiplier)
 
 	val textColor = TextColor.fromHexString(color)!!
 
@@ -1407,7 +1407,7 @@ enum class StarshipType(
 	companion object {
 		fun getUnlockedTypes(player: Player): List<StarshipType> = entries
 			.filter { it.canUse(player) }
-			.filter { !it.eventShip.and(!player.hasPermission("ion.ships.eventship")) }
+			.filter { !it.eventShip.and(!player.hasPermission(EVENT_SHIP_PERMISSION)) }
 			.sortedBy { it.minLevel }
 	}
 }

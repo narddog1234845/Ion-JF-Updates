@@ -240,15 +240,17 @@ object StarshipDetection : IonServerComponent() {
 			)
 		}
 
+		val isFreightTester = isFreightTestingShip(type.name) && (detector as? Player)?.hasPermission(EVENT_SHIP_PERMISSION) == true
 		val maxCrates = type.cargoCapacity(size)
+		val hasPhysicalCargoCapacity = type == StarshipType.JUMP_FREIGHTER || isFreightTester
 
-		if (cargoCrates > maxCrates) {
+		if (!hasPhysicalCargoCapacity && cargoCrates > maxCrates) {
 			throw DetectionFailedException(
 				"Your ship can only fit $maxCrates sticky pistons but it has $cargoCrates"
 			)
 		}
 
-		if (stickyPistons > maxCrates) {
+		if (!hasPhysicalCargoCapacity && stickyPistons > maxCrates) {
 			val message = text()
 				.append(text("WARNING: ", NamedTextColor.DARK_RED, TextDecoration.BOLD))
 				.append(text("This starship can only carry $maxCrates cargo crates, but it has $stickyPistons " +

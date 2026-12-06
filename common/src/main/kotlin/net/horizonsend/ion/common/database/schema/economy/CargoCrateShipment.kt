@@ -14,6 +14,10 @@ import org.litote.kmongo.ensureUniqueIndex
 import org.litote.kmongo.eq
 import org.litote.kmongo.gte
 import org.litote.kmongo.inc
+import org.litote.kmongo.exists
+import org.litote.kmongo.or
+import com.mongodb.client.model.Filters
+import com.mongodb.client.model.Updates
 import org.litote.kmongo.deleteOneById
 import java.util.Date
 import java.util.concurrent.TimeUnit
@@ -34,7 +38,8 @@ CargoCrateShipment(
     val crateCost: Double,
 	val crateRevenue: Double,
 	var forfeitedCrates: Int = 0,
-	var forfeitureOperations: MutableSet<String> = mutableSetOf()
+	var forfeitureOperations: MutableSet<String> = mutableSetOf(),
+	var deliveredSlotTokens: Set<String> = emptySet()
 ) : DbObject {
 	companion object : OidDbObjectCompanion<CargoCrateShipment>(CargoCrateShipment::class, setup = {
 		ensureUniqueIndex(CargoCrateShipment::itemStoredId)
@@ -61,28 +66,34 @@ CargoCrateShipment(
 			return id
 		}
 
-		fun addSold(itemId: String, amount: Int): Boolean {
+		fun addSold(itemId: String, amount: Int, slotToken: String? = null): Boolean {
 			if (amount <= 0) return false
 			repeat(3) {
 				val shipment = getByItemId(itemId) ?: return false
 				if (shipment.soldCrates + shipment.forfeitedCrates + amount > shipment.totalCrates) return false
+				val sold = inc(CargoCrateShipment::soldCrates, amount)
+				val filter = and(
+					CargoCrateShipment::itemStoredId eq itemId,
+					CargoCrateShipment::soldCrates eq shipment.soldCrates,
+					forfeitedCountMatches(shipment.forfeitedCrates)
+				)
 				if (col.updateOne(
-						and(
-							CargoCrateShipment::itemStoredId eq itemId,
-							CargoCrateShipment::soldCrates eq shipment.soldCrates,
-							CargoCrateShipment::forfeitedCrates eq shipment.forfeitedCrates
-						),
-						inc(CargoCrateShipment::soldCrates, amount)
+						if (slotToken == null) filter else and(filter, Filters.ne(CargoCrateShipment::deliveredSlotTokens.name, slotToken)),
+						if (slotToken == null) sold else combine(sold, Updates.addToSet(CargoCrateShipment::deliveredSlotTokens.name, slotToken))
 					).modifiedCount == 1L) return true
 			}
 			return false
 		}
 
-		fun removeSold(itemId: String, amount: Int) {
-			if (amount <= 0) return
+		fun removeSold(itemId: String, slotToken: String, amount: Int = 1) {
+			require(amount > 0)
 			col.updateOne(
-				and(CargoCrateShipment::itemStoredId eq itemId, CargoCrateShipment::soldCrates gte amount),
-				inc(CargoCrateShipment::soldCrates, -amount)
+				and(
+					CargoCrateShipment::itemStoredId eq itemId,
+					CargoCrateShipment::soldCrates gte amount,
+					Filters.eq(CargoCrateShipment::deliveredSlotTokens.name, slotToken)
+				),
+				combine(inc(CargoCrateShipment::soldCrates, -amount), Updates.pull(CargoCrateShipment::deliveredSlotTokens.name, slotToken))
 			)
 		}
 
@@ -96,7 +107,7 @@ CargoCrateShipment(
 						and(
 							CargoCrateShipment::itemStoredId eq itemId,
 							CargoCrateShipment::soldCrates eq shipment.soldCrates,
-							CargoCrateShipment::forfeitedCrates eq shipment.forfeitedCrates
+							forfeitedCountMatches(shipment.forfeitedCrates)
 						),
 						combine(
 							inc(CargoCrateShipment::forfeitedCrates, amount),
@@ -125,5 +136,9 @@ CargoCrateShipment(
 				)
 			)
 		}
+
+		private fun forfeitedCountMatches(amount: Int) =
+			if (amount == 0) or(CargoCrateShipment::forfeitedCrates eq 0, CargoCrateShipment::forfeitedCrates exists false)
+			else CargoCrateShipment::forfeitedCrates eq amount
 	}
 }

@@ -15,6 +15,8 @@ import net.horizonsend.ion.server.miscellaneous.utils.coordinates.RelativeFace
 import net.horizonsend.ion.server.miscellaneous.utils.getFacing
 import net.kyori.adventure.text.Component.text
 import net.kyori.adventure.text.format.NamedTextColor.AQUA
+import org.bukkit.Bukkit
+import org.bukkit.Location
 import org.bukkit.Material
 import org.bukkit.block.Sign
 import org.bukkit.block.data.Bisected
@@ -23,12 +25,15 @@ import org.bukkit.block.data.type.WallSign
 import org.bukkit.entity.Player
 import org.bukkit.event.block.Action
 import org.bukkit.event.player.PlayerInteractEvent
+import org.bukkit.inventory.EquipmentSlot
+import java.util.UUID
 
 object CargoPlacerMultiblock : Multiblock(), InteractableMultiblock, DisplayNameMultilblock {
 	override val name = "Cargoplacer"
 	override val displayName = text("Cargo Placer")
 	override val description = text("Transfers trade cargo using the sticky piston slots on the piloted ship.")
 	override val signText = createSignText(text("Cargo Placer", AQUA), null, null, null)
+	private val interactions = CargoPlacerInteractions()
 
 	// Bottom to top, with each row of a layer going inward from the sign's backing block.
 	private val layers = listOf(
@@ -74,8 +79,9 @@ object CargoPlacerMultiblock : Multiblock(), InteractableMultiblock, DisplayName
 	}
 
 	override fun onSignInteract(sign: Sign, player: Player, event: PlayerInteractEvent) {
-		if (event.action != Action.RIGHT_CLICK_BLOCK) return
+		if (event.action != Action.RIGHT_CLICK_BLOCK || event.hand != EquipmentSlot.HAND) return
 		event.isCancelled = true
+		if (!interactions.accept(Bukkit.getCurrentTick(), player.uniqueId, sign.location)) return
 
 		val ship = ActiveStarships.findByPilot(player)
 		if (ship == null || !isOnShip(sign, ship)) {
@@ -93,5 +99,19 @@ object CargoPlacerMultiblock : Multiblock(), InteractableMultiblock, DisplayName
 		return shape.getRequirementMap(inward).keys.all { offset ->
 			ship.contains(origin.x + offset.x, origin.y + offset.y, origin.z + offset.z)
 		}
+	}
+}
+
+/** A repeated packet or dispatch for the same player and sign in one tick runs once. */
+internal class CargoPlacerInteractions {
+	private var currentTick = Int.MIN_VALUE
+	private val handled = HashSet<Pair<UUID, Location>>()
+
+	fun accept(tick: Int, player: UUID, sign: Location): Boolean {
+		if (currentTick != tick) {
+			currentTick = tick
+			handled.clear()
+		}
+		return handled.add(player to sign)
 	}
 }

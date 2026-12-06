@@ -73,6 +73,27 @@ val serverPlugins = listOf(
 )
 
 val testServerPluginDir = rootProject.layout.projectDirectory.dir("run/paper/plugins").asFile
+val testEconomyPlugins = listOf(
+	ServerPlugin(
+		name = "Vault",
+		mode = PluginMode.EXTENDED,
+		downloadType = DownloadType.GITHUB_RELEASE_TAG,
+		tag = "1.7.3",
+		jarName = "Vault.jar",
+		source = "MilkBowl/Vault",
+		assetName = "Vault.jar"
+	),
+	ServerPlugin(
+		name = "EssentialsX",
+		mode = PluginMode.EXTENDED,
+		downloadType = DownloadType.GITHUB_RELEASE_TAG,
+		tag = "2.22.0",
+		jarName = "EssentialsX-2.22.0.jar",
+		source = "EssentialsX/Essentials",
+		assetName = "EssentialsX-2.22.0.jar"
+	)
+)
+
 
 fun httpGetText(url: String): String {
 	val connection = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -270,8 +291,18 @@ tasks.register("downloadProductionServerPlugins") {
 	doLast { downloadPlugins(pluginsFor(PluginMode.PRODUCTION)) }
 }
 
+val downloadTestServerEconomy = tasks.register("downloadTestServerEconomy") {
+	group = "test server"
+	description = "Install the default local Vault economy for cargo trade testing."
+	onlyIf { !providers.gradleProperty("useExistingTestEconomy").isPresent }
+	doLast {
+		downloadPlugins(testEconomyPlugins.filterNot { File(testServerPluginDir, it.jarName).isFile })
+	}
+}
+
 tasks.register("downloadTestServerDependencies") {
 	group = "test server"
+	dependsOn(downloadTestServerEconomy)
 	doLast {
 		downloadPlugins(pluginsFor(PluginMode.EXTENDED))
 	}

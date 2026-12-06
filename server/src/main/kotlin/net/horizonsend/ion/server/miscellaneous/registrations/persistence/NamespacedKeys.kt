@@ -87,6 +87,7 @@ object NamespacedKeys {
 
 	val FORBIDDEN_BLOCKS = key("forbidden_blocks")
 	val CARGO_CRATE = key("cargo_crate")
+	val CARGO_DELIVERY_TOKEN = key("cargo_delivery_token")
 
 	val POWER = key("power")
 	val GAS = key("Gas")

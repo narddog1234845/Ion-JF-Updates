@@ -10,6 +10,15 @@ fun findVaultEconomy(): Economy? {
 	return Bukkit.getServicesManager().getRegistration(Economy::class.java)?.provider?.takeIf { it.isEnabled }
 }
 
+/** Keeps Vault API types out of Bukkit's reflective listener registration. */
+internal class VaultPayments(private val economy: Economy) {
+	fun has(player: OfflinePlayer, amount: Double): Boolean = economy.has(player, amount)
+	fun withdraw(player: OfflinePlayer, amount: Double): Boolean = economy.withdrawPlayer(player, amount).transactionSuccess()
+	fun deposit(player: OfflinePlayer, amount: Double): Boolean = economy.depositPlayer(player, amount).transactionSuccess()
+}
+
+internal fun findVaultPayments(): VaultPayments? = findVaultEconomy()?.let(::VaultPayments)
+
 val VAULT_ECO: Economy get() = checkNotNull(findVaultEconomy()) { "No enabled Vault economy provider is registered." }
 
 fun OfflinePlayer.getMoneyBalance(): Double = VAULT_ECO.getBalance(this)

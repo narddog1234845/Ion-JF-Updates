@@ -121,6 +121,8 @@ class DeactivatedShipWorldCache(world: World) {
 
 	operator fun get(x: Int, y: Int, z: Int): StarshipData? = this[blockKey(x, y, z)]
 
+	fun ships(): List<StarshipData> = synchronized(mutex) { blockKeyMap.values.toList() }
+
 	fun getInChunk(chunk: Chunk): List<StarshipData> {
 		val chunkKey = chunk.chunkKey
 

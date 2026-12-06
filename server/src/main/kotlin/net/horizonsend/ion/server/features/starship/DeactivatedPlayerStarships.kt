@@ -55,6 +55,9 @@ object DeactivatedPlayerStarships : IonServerComponent() {
 		}
 	}
 
+	internal fun shipsInWorld(world: World): List<StarshipData> =
+		synchronized(lock) { DEACTIVATED_SHIP_WORLD_CACHES[world]?.ships().orEmpty() }
+
 	fun getContaining(world: World, x: Int, y: Int, z: Int): StarshipData? {
 		synchronized(lock) {
 			return getCache(world).getContaining(x, y, z)
@@ -207,7 +210,7 @@ object DeactivatedPlayerStarships : IonServerComponent() {
 		}
 
 		listen<WorldUnloadEvent> { event ->
-			DEACTIVATED_SHIP_WORLD_CACHES.remove(event.world)
+			synchronized(lock) { DEACTIVATED_SHIP_WORLD_CACHES.remove(event.world) }
 		}
 
 		listen<ChunkLoadEvent> { event ->
@@ -231,7 +234,7 @@ object DeactivatedPlayerStarships : IonServerComponent() {
 		PlayerStarshipData.find(PlayerStarshipData::levelName eq world.name).forEach { cache.add(it) }
 		AIStarshipData.find(AIStarshipData::levelName eq world.name).forEach { cache.add(it) }
 
-		DEACTIVATED_SHIP_WORLD_CACHES[world] = cache
+		synchronized(lock) { DEACTIVATED_SHIP_WORLD_CACHES[world] = cache }
 	}
 
 	fun getSaveFile(world: World, data: StarshipData): File {
