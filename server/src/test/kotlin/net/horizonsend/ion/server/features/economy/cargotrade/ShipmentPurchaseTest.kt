@@ -1,6 +1,8 @@
 package net.horizonsend.ion.server.features.economy.cargotrade
 
 import net.horizonsend.ion.server.features.economy.cargotrade.JumpFreighterCargoAutomation.CargoSlot
+import net.horizonsend.ion.server.features.economy.cargotrade.JumpFreighterCargoAutomation.OperationStatus
+import net.horizonsend.ion.server.features.economy.cargotrade.JumpFreighterCargoAutomation.OperationType
 import net.horizonsend.ion.server.features.multiblock.type.starship.CargoPlacerInteractions
 import net.horizonsend.ion.server.features.starship.hasFreightCapacity
 import net.horizonsend.ion.server.features.starship.starshipCargoCapacity
@@ -64,7 +66,7 @@ class ShipmentPurchaseTest {
 	}
 
 	@Test
-	fun `a duplicate sign callback runs once for each player and terminal in a tick`() {
+	fun `detection and use share the same sign gesture across adjacent ticks`() {
 		val clicks = CargoPlacerInteractions()
 		val player = UUID.randomUUID()
 		val sign = Location(null, 4.0, 100.0, 8.0)
@@ -72,7 +74,70 @@ class ShipmentPurchaseTest {
 		assertFalse(clicks.accept(100, player, sign.clone()))
 		assertTrue(clicks.accept(100, UUID.randomUUID(), sign))
 		assertTrue(clicks.accept(100, player, sign.clone().add(1.0, 0.0, 0.0)))
-		assertTrue(clicks.accept(101, player, sign))
+		assertFalse(clicks.accept(101, player, sign))
+		assertFalse(clicks.accept(105, player, sign))
+		assertTrue(clicks.accept(110, player, sign))
+	}
+
+	@Test
+	fun `disconnect leaves a paid load running and halts NPC dependent import`() {
+		assertFalse(haltCargoOnDisconnect(OperationType.LOADING))
+		assertTrue(haltCargoOnDisconnect(OperationType.UNLOADING))
+		assertFalse(haltCargoOnDisconnect(null))
+	}
+
+	@Test
+	fun `reconnect accepts the same checkpoint and the single crate written before a checkpoint`() {
+		assertEquals(2, reconcileLoadProgress(2, listOf(true, true, false, false)))
+		assertEquals(3, reconcileLoadProgress(2, listOf(true, true, true, false)))
+		assertNull(reconcileLoadProgress(2, listOf(true, false, false, false)))
+		assertNull(reconcileLoadProgress(1, listOf(true, true, true, false)))
+		assertNull(reconcileLoadProgress(1, listOf(true, false, true, false)))
+	}
+
+	@Test
+	fun `staff recovery translates the saved queue only when every tagged crate agrees`() {
+		val slots = List(1252) { index ->
+			CargoSlot(Vec3i(index * 2, 81, 8), Vec3i(index * 2, 82, 8), BlockFace.UP)
+		}
+		val offset = Vec3i(-19, -42, -12)
+		val loaded = (0 until 239).associateWith { slots[it].crate + offset }
+
+		val translated = checkNotNull(translateCargoSlots(slots, loaded))
+		assertEquals(loaded.getValue(238), translated[238].crate)
+		assertEquals(slots.last().piston + offset, translated.last().piston)
+		assertEquals(BlockFace.UP, translated.last().pistonFacing)
+		assertNull(translateCargoSlots(slots, loaded + (238 to slots[238].crate)))
+		assertNull(translateCargoSlots(slots, loaded + (1252 to Vec3i.ZERO)))
+		assertNull(translateCargoSlots(slots, emptyMap()))
+	}
+
+	@Test
+	fun `stop works for active operations and physically verified interrupted loads`() {
+		assertTrue(canStopCargo(OperationStatus.LOADING, OperationType.LOADING, verifiedLoad = false))
+		assertTrue(canStopCargo(OperationStatus.UNLOADING, OperationType.UNLOADING, verifiedLoad = false))
+		assertTrue(canStopCargo(OperationStatus.INTERRUPTED, OperationType.LOADING, verifiedLoad = true))
+		assertTrue(canStopCargo(OperationStatus.REVIEW_REQUIRED, OperationType.LOADING, verifiedLoad = true))
+		assertFalse(canStopCargo(OperationStatus.REVIEW_REQUIRED, OperationType.LOADING, verifiedLoad = false))
+		assertFalse(canStopCargo(OperationStatus.REVIEW_REQUIRED, OperationType.UNLOADING, verifiedLoad = true))
+		assertFalse(canStopCargo(OperationStatus.STOPPED, OperationType.LOADING, verifiedLoad = true))
+	}
+
+	@Test
+	fun `eta changes only on progress and excludes downtime when a checkpoint is reattached`() {
+		val timing = CargoProgressTiming(0L, CARGO_LOAD_INTERVAL_NANOS)
+		timing.recordProgress(200_000_000L, 1)
+		assertEquals(202_600L, timing.remainingMillis(1_013))
+		repeat(20) { assertEquals(202_600L, timing.remainingMillis(1_013)) }
+		timing.recordProgress(400_000_000L, 1)
+		assertEquals(202_400L, timing.remainingMillis(1_012))
+
+		val recoveredAt = 2_000_000_000_000L
+		val recovered = CargoProgressTiming(recoveredAt, CARGO_LOAD_INTERVAL_NANOS)
+		assertEquals(168_666L, recovered.remainingMillis(1_012))
+		recovered.recordProgress(recoveredAt + 200_000_000L, 1)
+		assertEquals(202_200L, recovered.remainingMillis(1_011))
+		assertNull(recovered.remainingMillis(0))
 	}
 
 	@Test

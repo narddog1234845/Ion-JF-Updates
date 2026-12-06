@@ -8,6 +8,7 @@ import net.horizonsend.ion.common.extensions.information
 import net.horizonsend.ion.common.extensions.success
 import net.horizonsend.ion.common.extensions.userError
 import net.horizonsend.ion.server.IonServer
+import net.horizonsend.ion.server.features.economy.cargotrade.JumpFreighterCargoAutomation
 import net.horizonsend.ion.server.command.SLCommand
 import net.horizonsend.ion.server.features.ai.module.targeting.TargetingModule
 import net.horizonsend.ion.server.features.client.display.ClientDisplayEntities.highlightBlock
@@ -39,6 +40,10 @@ import org.bukkit.util.Vector
 @CommandPermission("starlegacy.starshipdebug")
 @CommandAlias("starshipdebug|sbug")
 object StarshipDebugCommand : SLCommand() {
+	@Subcommand("freight recover")
+	fun onFreightRecover(sender: Player, operationId: String) =
+		JumpFreighterCargoAutomation.recoverReviewedLoad(sender, operationId)
+
 	@Suppress("Unused")
 	@Subcommand("teleport")
 	fun onTeleport(sender: Player, world: World, x: Int, y: Int, z: Int) {

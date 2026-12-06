@@ -29,7 +29,9 @@ data class JumpFreighterCargoOperation(
 	var destinationTerritory: String? = null,
 	val operationId: String = _id.toString(),
 	var pendingForfeiture: Boolean = false,
-	var unsettledDeliveries: Map<String, Int> = emptyMap()
+	var unsettledDeliveries: Map<String, Int> = emptyMap(),
+	var loadWorldId: String? = null,
+	var loadComputerKey: Long? = null
 ) : DbObject {
 	companion object : OidDbObjectCompanion<JumpFreighterCargoOperation>(JumpFreighterCargoOperation::class, setup = {
 		ensureUniqueIndex(JumpFreighterCargoOperation::shipId)
@@ -54,7 +56,9 @@ data class JumpFreighterCargoOperation(
 					setValue(JumpFreighterCargoOperation::destinationTerritory, state.destinationTerritory),
 					setValue(JumpFreighterCargoOperation::operationId, state.operationId),
 					setValue(JumpFreighterCargoOperation::pendingForfeiture, state.pendingForfeiture),
-					setValue(JumpFreighterCargoOperation::unsettledDeliveries, state.unsettledDeliveries)
+					setValue(JumpFreighterCargoOperation::unsettledDeliveries, state.unsettledDeliveries),
+					setValue(JumpFreighterCargoOperation::loadWorldId, state.loadWorldId),
+					setValue(JumpFreighterCargoOperation::loadComputerKey, state.loadComputerKey)
 				),
 				UpdateOptions().upsert(true)
 			)

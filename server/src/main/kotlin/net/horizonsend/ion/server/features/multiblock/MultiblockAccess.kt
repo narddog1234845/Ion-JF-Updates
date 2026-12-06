@@ -13,6 +13,8 @@ import net.horizonsend.ion.server.features.multiblock.MultiblockEntities.removeM
 import net.horizonsend.ion.server.features.multiblock.entity.MultiblockEntity
 import net.horizonsend.ion.server.features.multiblock.type.EntityMultiblock
 import net.horizonsend.ion.server.features.multiblock.type.InteractableMultiblock
+import net.horizonsend.ion.server.features.multiblock.type.starship.CargoPlacerInteractions
+import net.horizonsend.ion.server.features.multiblock.type.starship.CargoPlacerMultiblock
 import net.horizonsend.ion.server.features.world.IonWorld.Companion.ion
 import net.horizonsend.ion.server.miscellaneous.registrations.persistence.NamespacedKeys.MULTIBLOCK
 import net.horizonsend.ion.server.miscellaneous.utils.ADJACENT_BLOCK_FACES
@@ -26,6 +28,7 @@ import net.horizonsend.ion.server.miscellaneous.utils.getFacing
 import net.horizonsend.ion.server.miscellaneous.utils.getRelativeIfLoaded
 import net.horizonsend.ion.server.miscellaneous.utils.isSign
 import net.kyori.adventure.audience.Audience
+import org.bukkit.Bukkit
 import org.bukkit.World
 import org.bukkit.block.Block
 import org.bukkit.block.BlockFace
@@ -45,6 +48,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.jvm.optionals.getOrNull
 
 object MultiblockAccess : IonServerComponent() {
+	private val cargoPlacerInteractions = CargoPlacerInteractions()
 	private val multiblockOriginCache: MutableMap<World, LoadingCache<Pair<Vec3i, BlockFace>, Optional<Multiblock>>> = mutableMapOf()
 	/** Provides the means to access the multiblock origin cache from the sign position */
 	private data class StructureLocator(val structureDirection: BlockFace, val structureOrigin: Vec3i)
@@ -182,7 +186,7 @@ object MultiblockAccess : IonServerComponent() {
 	 * @return if the multiblock could be created properly.
 	 **/
 	fun setupMultiblock(detector: Player?, sign: Sign, world: World, x: Int, y: Int, z: Int, structureDirection: BlockFace, multiblock: Multiblock): Boolean {
-		Tasks.sync {
+		Tasks.syncOrImmediate(immediate = multiblock === CargoPlacerMultiblock && Bukkit.isPrimaryThread()) {
 			sign.persistentDataContainer.set(
 				MULTIBLOCK,
 				STRING,
@@ -279,6 +283,13 @@ object MultiblockAccess : IonServerComponent() {
 
 		val clickedBlock = event.clickedBlock ?: return
 		val sign = clickedBlock.state as? Sign ?: return
+		val freightSign = getStored(sign, checkStructure = false) === CargoPlacerMultiblock ||
+			CargoPlacerMultiblock.matchesUndetectedSign(sign)
+		if (freightSign) {
+			if (event.action != Action.RIGHT_CLICK_BLOCK) return
+			event.isCancelled = true
+			if (!cargoPlacerInteractions.accept(Bukkit.getCurrentTick(), event.player.uniqueId, sign.location)) return
+		}
 
 		if (sign.persistentDataContainer.has(MULTIBLOCK)) {
 			checkInteractable(sign, event)

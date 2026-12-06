@@ -93,9 +93,7 @@ object PilotedStarships : IonServerComponent() {
 			val controller = ActiveStarships.findByPilot(event.player)?.controller ?: return@listen
 
 			val starship = map[controller] ?: return@listen
-			unpilot(starship) // release the player's starship if they are piloting one
-
-			starship.pilotDisconnectLocation = loc
+			if (unpilot(starship)) starship.pilotDisconnectLocation = loc
 		}
 
 		listen<PlayerJoinEvent> { event ->
@@ -110,10 +108,9 @@ object PilotedStarships : IonServerComponent() {
 			event.player.teleport(loc.toLocation(starship.world).toCenterLocation().subtract(0.0, 0.5, 0.0))
 
 			tryPilot(event.player, starship.data)
-
-			starship.pilotDisconnectLocation = null
-
-			event.player.success("Since you logged out while piloting, you were teleported back to your starship")
+			if (ActiveStarships.findByPilot(event.player) === starship) {
+				starship.pilotDisconnectLocation = null
+			}
 		}
 	}
 

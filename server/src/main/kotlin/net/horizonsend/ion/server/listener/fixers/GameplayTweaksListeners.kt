@@ -3,12 +3,14 @@ package net.horizonsend.ion.server.listener.fixers
 import net.horizonsend.ion.common.extensions.userError
 import net.horizonsend.ion.server.features.starship.DeactivatedPlayerStarships
 import net.horizonsend.ion.server.features.starship.StarshipState
+import net.horizonsend.ion.server.features.starship.active.ActiveStarships
 import net.horizonsend.ion.server.features.starship.event.StarshipPilotEvent
 import net.horizonsend.ion.server.listener.SLEventListener
 import net.horizonsend.ion.server.miscellaneous.utils.coordinates.blockKey
 import net.horizonsend.ion.server.miscellaneous.utils.coordinates.blockKeyX
 import net.horizonsend.ion.server.miscellaneous.utils.coordinates.blockKeyY
 import net.horizonsend.ion.server.miscellaneous.utils.coordinates.blockKeyZ
+import net.horizonsend.ion.server.miscellaneous.utils.getBlockTypeSafe
 import org.bukkit.Location
 import org.bukkit.Material
 import org.bukkit.block.data.BlockData
@@ -25,6 +27,22 @@ class GameplayTweaksListeners : SLEventListener() {
 	@EventHandler
 	@Suppress("Unused")
 	fun craftPilotEvent(event: StarshipPilotEvent) {
+		val active = ActiveStarships[event.data._id]
+		if (active != null) {
+			// The saved block map predates any cargo loaded while this ship was active.
+			var missingCrate = false
+			active.iterateBlocks { x, y, z ->
+				if (missingCrate || active.contains(x, y + 1, z)) return@iterateBlocks
+				if (getBlockTypeSafe(active.world, x, y, z)?.name?.contains("PISTON") == true &&
+					getBlockTypeSafe(active.world, x, y + 1, z)?.name?.contains("SHULKER") == true
+				) missingCrate = true
+			}
+			if (missingCrate) {
+				event.isCancelled = true
+				event.player.userError("Undetected crates found, redetect the craft before piloting!")
+			}
+			return
+		}
 		val state: StarshipState = DeactivatedPlayerStarships.getSavedState(event.data) ?: return
 
 		for ((blockKey: Long, block: BlockData) in state.blockMap) {

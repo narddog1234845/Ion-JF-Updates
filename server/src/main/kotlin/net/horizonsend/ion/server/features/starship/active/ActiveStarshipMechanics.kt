@@ -10,6 +10,7 @@ import net.horizonsend.ion.server.IonServer
 import net.horizonsend.ion.server.configuration.ConfigurationFiles
 import net.horizonsend.ion.server.configuration.ServerConfiguration
 import net.horizonsend.ion.server.core.IonServerComponent
+import net.horizonsend.ion.server.features.economy.cargotrade.JumpFreighterCargoAutomation
 import net.horizonsend.ion.server.features.nations.region.Regions
 import net.horizonsend.ion.server.features.cache.PlayerSettingsCache.getSettingOrThrow
 import net.horizonsend.ion.server.features.player.CombatTimer
@@ -88,7 +89,9 @@ object ActiveStarshipMechanics : IonServerComponent() {
 
 	private fun deactivateUnpilotedPlayerStarships() {
 		for (ship in ActiveStarships.allControlledStarships()) {
-			if (ship.minutesUnpiloted >= 5) DeactivatedPlayerStarships.deactivateAsync(ship)
+			if (ship.minutesUnpiloted >= 5 && !JumpFreighterCargoAutomation.keepsShipActive(ship)) {
+				DeactivatedPlayerStarships.deactivateAsync(ship)
+			}
 		}
 	}
 
