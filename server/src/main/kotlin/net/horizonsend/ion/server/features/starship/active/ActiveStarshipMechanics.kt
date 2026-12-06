@@ -484,7 +484,12 @@ object ActiveStarshipMechanics : IonServerComponent() {
 	}
 
 	override fun onDisable() {
-		// release all ships on shutdown
-		ActiveStarships.allControlledStarships().forEach { DeactivatedPlayerStarships.deactivateNow(it) }
+		for (ship in ActiveStarships.allControlledStarships()) {
+			try {
+				DeactivatedPlayerStarships.deactivateNow(ship)
+			} catch (exception: Exception) {
+				log.error("Could not save ship ${ship.dataId} during shutdown", exception)
+			}
+		}
 	}
 }

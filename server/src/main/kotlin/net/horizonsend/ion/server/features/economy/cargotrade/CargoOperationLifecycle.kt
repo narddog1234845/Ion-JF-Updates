@@ -1,5 +1,7 @@
 package net.horizonsend.ion.server.features.economy.cargotrade
 
+import net.horizonsend.ion.common.database.schema.economy.JumpFreighterCargoOperation
+import net.horizonsend.ion.common.database.schema.misc.SLPlayerId
 import net.horizonsend.ion.server.features.economy.cargotrade.JumpFreighterCargoAutomation.OperationStatus
 import net.horizonsend.ion.server.features.economy.cargotrade.JumpFreighterCargoAutomation.OperationType
 import net.horizonsend.ion.server.features.economy.cargotrade.JumpFreighterCargoAutomation.CargoSlot
@@ -11,6 +13,21 @@ internal fun canStopCargo(status: OperationStatus, type: OperationType, verified
 	OperationStatus.LOADING, OperationStatus.UNLOADING -> true
 	OperationStatus.INTERRUPTED, OperationStatus.REVIEW_REQUIRED -> type == OperationType.LOADING && verifiedLoad
 	else -> false
+}
+
+internal fun matchesOrphanedLoadSite(
+	state: JumpFreighterCargoOperation,
+	captain: SLPlayerId,
+	worldId: String,
+	computerKey: Long
+): Boolean {
+	val recoverableStatus = when (state.status) {
+		OperationStatus.LOADING.name, OperationStatus.INTERRUPTED.name, OperationStatus.REVIEW_REQUIRED.name -> true
+		else -> false
+	}
+	return recoverableStatus && state.operationType == OperationType.LOADING.name &&
+		state.owner == captain && state.loadWorldId == worldId && state.loadComputerKey == computerKey &&
+		!state.pendingForfeiture && state.unsettledDeliveries.isEmpty()
 }
 
 internal class CargoProgressTiming(

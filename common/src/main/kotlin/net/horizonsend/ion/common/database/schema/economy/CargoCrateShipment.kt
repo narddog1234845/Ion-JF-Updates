@@ -35,6 +35,7 @@ CargoCrateShipment(
     val destinationTerritory: Oid<Territory>,
     var soldCrates: Int,
     val totalCrates: Int,
+    /** Purchase price for one crate, used when returning crates to the origin. */
     val crateCost: Double,
 	val crateRevenue: Double,
 	var forfeitedCrates: Int = 0,
@@ -55,13 +56,13 @@ CargoCrateShipment(
             from: Oid<Territory>,
             to: Oid<Territory>,
             total: Int,
-            cost: Double,
+            costPerCrate: Double,
             revenue: Double
 		): Oid<CargoCrateShipment> {
 			val id = objId<CargoCrateShipment>()
 			val itemId = id.toString()
 			col.insertOne(
-				CargoCrateShipment(id, itemId, player, crate, claimed, expires, from, to, 0, total, cost, revenue)
+				CargoCrateShipment(id, itemId, player, crate, claimed, expires, from, to, 0, total, costPerCrate, revenue)
 			)
 			return id
 		}

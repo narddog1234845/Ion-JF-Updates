@@ -496,7 +496,8 @@ object ShipmentManager : IonServerComponent() {
 			val now = Date()
 			val expires = Date(now.time + TimeUnit.DAYS.toMillis(shipment.expiryDays.toLong()))
 			val id = runCatching {
-				CargoCrateShipment.create(playerId, shipment.crate, now, expires, origin, shipment.to.territoryId, count, cost, shipment.crateRevenue)
+				CargoCrateShipment.create(playerId, shipment.crate, now, expires, origin, shipment.to.territoryId, count,
+					costPerCrate = shipment.crateCost, revenue = shipment.crateRevenue)
 			}.getOrElse {
 				log.error("Unable to create cargo shipment for $playerId", it)
 				reservation.release(claim)

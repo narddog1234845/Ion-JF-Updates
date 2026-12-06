@@ -10,6 +10,7 @@ import org.litote.kmongo.ensureUniqueIndex
 import org.litote.kmongo.eq
 import org.litote.kmongo.setValue
 import com.mongodb.client.model.UpdateOptions
+import org.litote.kmongo.and
 import org.litote.kmongo.combine
 
 /** Durable checkpoint for the current cargo operation of one player Jump Freighter. */
@@ -38,6 +39,22 @@ data class JumpFreighterCargoOperation(
 	}) {
 		fun getForShip(ship: Oid<StarshipData>): JumpFreighterCargoOperation? =
 			findOne(JumpFreighterCargoOperation::shipId eq ship)
+
+		/** Move the existing checkpoint in place so a recovery never makes a second paid queue. */
+		fun reattach(expected: JumpFreighterCargoOperation, replacement: JumpFreighterCargoOperation): Boolean =
+			col.updateOne(
+				and(
+					JumpFreighterCargoOperation::shipId eq expected.shipId,
+					JumpFreighterCargoOperation::operationId eq expected.operationId,
+					JumpFreighterCargoOperation::status eq expected.status,
+					JumpFreighterCargoOperation::processed eq expected.processed
+				),
+				combine(
+					setValue(JumpFreighterCargoOperation::shipId, replacement.shipId),
+					setValue(JumpFreighterCargoOperation::status, replacement.status),
+					setValue(JumpFreighterCargoOperation::updatedAtMillis, replacement.updatedAtMillis)
+				)
+			).modifiedCount == 1L
 
 		fun save(state: JumpFreighterCargoOperation) {
 			col.updateOne(

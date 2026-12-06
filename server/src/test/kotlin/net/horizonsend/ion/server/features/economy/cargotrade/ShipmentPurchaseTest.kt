@@ -1,5 +1,9 @@
 package net.horizonsend.ion.server.features.economy.cargotrade
 
+import net.horizonsend.ion.common.database.objId
+import net.horizonsend.ion.common.database.schema.economy.JumpFreighterCargoOperation
+import net.horizonsend.ion.common.database.schema.starships.StarshipData
+import net.horizonsend.ion.common.database.slPlayerId
 import net.horizonsend.ion.server.features.economy.cargotrade.JumpFreighterCargoAutomation.CargoSlot
 import net.horizonsend.ion.server.features.economy.cargotrade.JumpFreighterCargoAutomation.OperationStatus
 import net.horizonsend.ion.server.features.economy.cargotrade.JumpFreighterCargoAutomation.OperationType
@@ -96,6 +100,24 @@ class ShipmentPurchaseTest {
 		assertNull(reconcileLoadProgress(2, listOf(true, false, false, false)))
 		assertNull(reconcileLoadProgress(1, listOf(true, true, true, false)))
 		assertNull(reconcileLoadProgress(1, listOf(true, false, true, false)))
+	}
+
+	@Test
+	fun `an orphaned load requires the original captain world and ship computer`() {
+		val captain = UUID.randomUUID().slPlayerId
+		val load = JumpFreighterCargoOperation(
+			shipId = objId<StarshipData>(), owner = captain, operationType = OperationType.LOADING.name,
+			status = OperationStatus.LOADING.name, processed = 16, total = 200, startedAtMillis = 1L, updatedAtMillis = 2L,
+			loadWorldId = "trade-world-id", loadComputerKey = 42L
+		)
+		assertTrue(matchesOrphanedLoadSite(load, captain, "trade-world-id", 42L))
+		assertFalse(matchesOrphanedLoadSite(load, UUID.randomUUID().slPlayerId, "trade-world-id", 42L))
+		assertFalse(matchesOrphanedLoadSite(load, captain, "another-world", 42L))
+		assertFalse(matchesOrphanedLoadSite(load, captain, "trade-world-id", 43L))
+		assertFalse(matchesOrphanedLoadSite(load.copy(loadWorldId = null), captain, "trade-world-id", 42L))
+		assertFalse(matchesOrphanedLoadSite(load.copy(status = OperationStatus.COMPLETED.name), captain, "trade-world-id", 42L))
+		assertFalse(matchesOrphanedLoadSite(load.copy(pendingForfeiture = true), captain, "trade-world-id", 42L))
+		assertFalse(matchesOrphanedLoadSite(load.copy(unsettledDeliveries = mapOf("receipt" to 1)), captain, "trade-world-id", 42L))
 	}
 
 	@Test

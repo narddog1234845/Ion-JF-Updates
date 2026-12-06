@@ -1,5 +1,6 @@
 package net.horizonsend.ion.server.features.transport.manager.holders
 
+import net.horizonsend.ion.server.IonServer
 import net.horizonsend.ion.server.features.multiblock.manager.MultiblockManager
 import net.horizonsend.ion.server.features.starship.movement.StarshipMovement
 import net.horizonsend.ion.server.features.transport.NewTransport
@@ -78,6 +79,8 @@ class ShipCacheHolder<T: TransportCache>(override val transportManager: ShipTran
 	}
 
 	fun release() {
+		// The world transport caches are rebuilt on startup. Paper rejects new tasks during plugin shutdown.
+		if (!IonServer.isEnabled) return
 		Tasks.async {
 			cache.getRawCache().keys.forEach { key -> cache.getCached(key)?.onInvalidate() }
 			transportManager.starship.iterateBlocks { x, y, z ->

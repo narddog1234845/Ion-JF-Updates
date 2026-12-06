@@ -331,10 +331,13 @@ object DeactivatedPlayerStarships : IonServerComponent() {
 		val carriedShipStateMap = Object2ObjectOpenHashMap<StarshipData, StarshipState>()
 
 		val state: StarshipState = Tasks.getSyncBlocking {
-			// this needs to be removed sync!
-			ActiveStarships.remove(starship)
-
-			starship.subsystems.forEach { it.handleRelease() }
+			try {
+				ActiveStarships.remove(starship)
+				starship.subsystems.forEach { it.handleRelease() }
+			} catch (exception: Exception) {
+				if (IonServer.isEnabled) throw exception
+				log.error("Cleanup failed while saving ship ${starship.dataId} at shutdown", exception)
+			}
 
 			for ((ship: StarshipData, blocks: Set<Long>) in starship.carriedShips) {
 				if (!blocks.isEmpty()) {

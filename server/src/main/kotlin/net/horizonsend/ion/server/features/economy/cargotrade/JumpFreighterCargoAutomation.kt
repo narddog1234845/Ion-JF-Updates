@@ -91,6 +91,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 	private var nextDisplayAt = 0L
 	private val reconcilingStops = mutableSetOf<Oid<*>>()
 	private val checkingRecoveries = mutableMapOf<Oid<*>, ActiveControlledStarship>()
+	private val reattachingLoads = mutableSetOf<Oid<*>>()
 	private val chunkTickets = mutableMapOf<LoadChunk, Pair<Int, Boolean>>()
 	private val loadTickets = mutableMapOf<Oid<*>, Set<LoadChunk>>()
 
@@ -177,6 +178,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 		loadTickets.keys.toList().forEach(::releaseLoadChunks)
 		pendingOperations.clear()
 		checkingRecoveries.clear()
+		reattachingLoads.clear()
 		dbWriter.shutdown()
 		try {
 			dbWriter.awaitTermination(5, TimeUnit.SECONDS)
@@ -264,7 +266,9 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 	}
 
 	private fun recoverCargoPlacer(ship: ActiveControlledStarship) {
-		if (!initialized || !hasFreightCapacity(ship.type.name, canTestEventShips = true) || runtimes.containsKey(ship.dataId)) return
+		if (!initialized || !hasFreightCapacity(ship.type.name, canTestEventShips = true) ||
+			runtimes.containsKey(ship.dataId) || ship.dataId in reattachingLoads
+		) return
 		val key = ship.dataId
 		val state = operationStates[key] ?: return
 		if (state.status != OperationStatus.LOADING.name && state.status != OperationStatus.INTERRUPTED.name) return
@@ -312,7 +316,9 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 
 	fun canStartLoading(player: Player, ship: ActiveControlledStarship, count: Int): Boolean {
 		val key = ship.dataId
-		if (!initialized || operationNeedsReconciliation(key) || count <= 0 || ship.hasPendingMovement || ship.isTeleporting || !validateAccess(player, ship) || key in pendingOperations || operations[key]?.status in ACTIVE_STATUSES || operationStates[key]?.status in ACTIVE_STATUS_NAMES) return false
+		if (!initialized || operationNeedsReconciliation(key) || count <= 0 || ship.hasPendingMovement || ship.isTeleporting ||
+			!validateAccess(player, ship) || isOperationActive(ship) || operationStates[key]?.status in ACTIVE_STATUS_NAMES
+		) return false
 		if (integrations[key]?.sign() == null) return false
 		return availableSlots(ship, count).size == count
 	}
@@ -1127,6 +1133,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 
 	/** Staff can retry a paid loading checkpoint after independently verifying the original debit. */
 	internal fun recoverReviewedLoad(player: Player, operationId: String) {
+		if (!player.hasPermission("starlegacy.starshipdebug")) return
 		val ship = ActiveStarships.findByPilot(player)
 		if (ship == null) {
 			player.userError("Pilot the affected ship and open its Cargo Placer first.")
@@ -1135,10 +1142,18 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 		if (!validateAccess(player, ship)) return
 		val state = operationStates[ship.dataId]
 		val integration = integrations[ship.dataId]
-		if (!initialized || integration?.sign() == null || state?.operationId != operationId ||
+		if (!initialized || integration?.sign() == null) {
+			player.userError("Open the affected ship's Cargo Placer before recovering the load.")
+			return
+		}
+		if (state == null) {
+			reattachOrphanedLoad(player, ship, integration, operationId)
+			return
+		}
+		if (state.operationId != operationId ||
 			state.operationType != OperationType.LOADING.name || state.status !in setOf(OperationStatus.REVIEW_REQUIRED.name, OperationStatus.INTERRUPTED.name)
 		) {
-			player.userError("No matching interrupted paid load on this ship. Open its Cargo Placer to bind the terminal.")
+			player.userError("No matching interrupted paid load on this ship.")
 			return
 		}
 		Tasks.async {
@@ -1151,17 +1166,94 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 					player.userError("Recovery refused for $operationId. Verify the unexpired shipment, original slot positions, and crate tags.")
 					return@sync
 				}
-				val accepted = recoverLoading(ship, integration, state, allowTranslation = true) { saved ->
-					if (saved) {
-						log.info("${player.name} recovered paid freight operation $operationId from ${state.processed}/${state.total}")
-						if (player.isOnline) player.sendMessage(text("Recovered paid load $operationId using the original payment."))
-					} else if (player.isOnline) {
-						player.userError("The recovery checkpoint could not be saved. Freight operation $operationId still needs review.")
-					}
-				}
-				if (!accepted) player.userError("Recovery refused for $operationId. The saved cargo positions or crate tags did not match the hold.")
+				resumeReviewedLoad(player, ship, integration, state, allowTranslation = true)
 			}
 		}
+	}
+
+	private fun reattachOrphanedLoad(player: Player, ship: ActiveControlledStarship, integration: CargoIntegration, operationId: String) {
+		@Suppress("UNCHECKED_CAST")
+		val key = ship.dataId as Oid<StarshipData>
+		val data = ship.data as? PlayerStarshipData
+		val state = operationStates.values.singleOrNull { it.operationId == operationId }
+		if (state == null || data == null || isOperationActive(ship) || ActiveStarships[state.shipId] != null ||
+			state.shipId in reattachingLoads || !matchesOrphanedLoadSite(state, data.captain, ship.world.uid.toString(), data.blockKey)
+		) {
+			player.userError("No recoverable load matches this ship's captain, world, and original computer location.")
+			return
+		}
+		val rebound = state.copy(shipId = key, status = OperationStatus.INTERRUPTED.name, updatedAtMillis = System.currentTimeMillis())
+		val slots = state.slotKeys.mapNotNull(::decodeSlot)
+		val verified = verifiedLoadProgress(ship, integration, rebound, slots)
+		if (verified == null || verified == 0 || emptyValidSlots(ship, slots.drop(verified)).size != slots.size - verified) {
+			player.userError("The saved crate tags or remaining slots do not match this hold. Staff review is required.")
+			return
+		}
+
+		reattachingLoads.add(state.shipId)
+		reattachingLoads.add(key)
+		try {
+			dbWriter.execute {
+				@Suppress("UNCHECKED_CAST")
+				val originalId = state.shipId as Oid<PlayerStarshipData>
+				fun confirmedCheckpoint(): CargoOperationData? {
+					val persisted = CargoOperationData.getForShip(key)
+					if (persisted == null) return null
+					check(persisted.operationId == operationId && persisted.status == rebound.status &&
+						persisted.updatedAtMillis == rebound.updatedAtMillis
+					) { "Ship $key already has a saved freight operation" }
+					return persisted
+				}
+				val result = runCatching {
+					if (PlayerStarshipData.findById(originalId) != null || !validRecoveryShipment(state)) return@runCatching null
+					if (CargoOperationData.reattach(state, rebound)) rebound else confirmedCheckpoint()
+				}.recoverCatching { error ->
+					log.error("Could not confirm freight reattachment for $operationId", error)
+					confirmedCheckpoint()
+				}
+				if (!IonServer.isEnabled) return@execute
+				Tasks.sync {
+					reattachingLoads.remove(state.shipId)
+					if (result.isFailure) {
+						log.error("Freight reattachment outcome is unknown for $operationId on $key", result.exceptionOrNull())
+						if (player.isOnline) player.userError("Restart the server to verify the saved freight checkpoint for $operationId.")
+						return@sync
+					}
+					reattachingLoads.remove(key)
+					val saved = result.getOrNull()
+					if (saved == null) {
+						if (player.isOnline) player.userError("Recovery refused. Verify the original registration and paid shipment.")
+						return@sync
+					}
+					operationStates.remove(state.shipId, state)
+					operations.remove(state.shipId)
+					operationStates[key] = saved
+					operations[key] = snapshot(saved)
+					log.info("Reattached freight operation $operationId from ship ${state.shipId} to $key")
+					if (player.isOnline && ActiveStarships.findByPilot(player) === ship &&
+						player.hasPermission("starlegacy.starshipdebug") && validateAccess(player, ship)
+					) resumeReviewedLoad(player, ship, integration, saved, allowTranslation = false)
+				}
+			}
+		} catch (exception: java.util.concurrent.RejectedExecutionException) {
+			reattachingLoads.remove(state.shipId)
+			reattachingLoads.remove(key)
+			log.error("Could not queue freight recovery for $operationId", exception)
+			player.userError("Freight recovery is temporarily unavailable.")
+		}
+	}
+
+	private fun resumeReviewedLoad(player: Player, ship: ActiveControlledStarship, integration: CargoIntegration, state: CargoOperationData, allowTranslation: Boolean) {
+		val operationId = state.operationId
+		val accepted = integration.sign() != null && recoverLoading(ship, integration, state, allowTranslation) { saved ->
+			if (saved) {
+				log.info("${player.name} recovered paid freight operation $operationId from ${state.processed}/${state.total}")
+				if (player.isOnline) player.sendMessage(text("Recovered paid load $operationId using the original payment."))
+			} else if (player.isOnline) {
+				player.userError("The recovery checkpoint could not be saved. Freight operation $operationId still needs review.")
+			}
+		}
+		if (!accepted) player.userError("Recovery refused for $operationId. Check the saved cargo positions and crate tags.")
 	}
 
 	@EventHandler(priority = EventPriority.LOWEST)
@@ -1200,7 +1292,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 
 	private fun isOperationActive(ship: ActiveStarship): Boolean {
 		val key = ship.dataId
-		return key in pendingOperations || operations[key]?.status in ACTIVE_STATUSES
+		return key in pendingOperations || key in reattachingLoads || operations[key]?.status in ACTIVE_STATUSES
 	}
 
 	private fun formatTime(millis: Long): String {
