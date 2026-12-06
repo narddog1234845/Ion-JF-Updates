@@ -5,8 +5,6 @@ import net.horizonsend.ion.server.gui.invui.misc.util.input.validator.ValidatorR
 import net.kyori.adventure.text.Component.text
 import java.util.concurrent.atomic.AtomicReference
 
-internal const val MANUAL_FREIGHT_PURCHASE_LIMIT = 1_252
-
 internal fun shipmentQuantityRange(minimum: Int, configuredMaximum: Int, capacity: Int, useFullCapacity: Boolean): IntRange {
 	val maximum = if (useFullCapacity) capacity else minOf(capacity, configuredMaximum)
 	return minimum..maximum

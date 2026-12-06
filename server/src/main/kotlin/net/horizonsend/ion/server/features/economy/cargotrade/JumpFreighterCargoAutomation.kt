@@ -117,6 +117,8 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 		val slots: List<CargoSlot>,
 		val importSession: ShipmentManager.JumpFreighterImportSession? = null,
 		var ready: Boolean = true,
+		var placedCrates: Int = 0,
+		var peakPlacementsInSecond: Int = 0,
 		val timing: CargoProgressTiming = CargoProgressTiming(
 			System.nanoTime(),
 			if (state.operationType == OperationType.LOADING.name) CARGO_LOAD_INTERVAL_NANOS else 0L
@@ -900,9 +902,13 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 				failOperation(key, reviewLoading = true)
 				return
 			}
-			if (alreadyPlaced) runtime.ship.blocks.add(blockKey(slot.crate.x, slot.crate.y, slot.crate.z))
 			val placedAt = System.nanoTime()
-			cadence.placed(placedAt)
+			if (alreadyPlaced) {
+				runtime.ship.blocks.add(blockKey(slot.crate.x, slot.crate.y, slot.crate.z))
+			} else {
+				runtime.placedCrates++
+				runtime.peakPlacementsInSecond = maxOf(runtime.peakPlacementsInSecond, cadence.placed(placedAt))
+			}
 			runtime.timing.recordProgress(placedAt, 1)
 			runtime.state.processed++
 			runtime.state.updatedAtMillis = System.currentTimeMillis()
@@ -932,6 +938,10 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 		if (runtime.state.processed > 0) runtime.ship.calculateHitbox()
 		persistAndSettle(runtime.state, runtime.importSession, stopped = false)
 		updateDisplays(key, clearHud = true)
+		if (runtime.placedCrates > 0) {
+			log.info("Freight load ${runtime.state.operationId} on ship $key placed ${runtime.placedCrates} crates. " +
+				"Peak ${runtime.peakPlacementsInSecond} placements in a rolling second.")
+		}
 	}
 
 	private fun failOperation(key: Oid<*>, reviewLoading: Boolean) {

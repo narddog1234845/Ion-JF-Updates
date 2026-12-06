@@ -55,9 +55,6 @@ object DeactivatedPlayerStarships : IonServerComponent() {
 		}
 	}
 
-	internal fun shipsInWorld(world: World): List<StarshipData> =
-		synchronized(lock) { DEACTIVATED_SHIP_WORLD_CACHES[world]?.ships().orEmpty() }
-
 	fun getContaining(world: World, x: Int, y: Int, z: Int): StarshipData? {
 		synchronized(lock) {
 			return getCache(world).getContaining(x, y, z)

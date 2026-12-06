@@ -3,13 +3,13 @@ package net.horizonsend.ion.server.features.economy.cargotrade
 import net.horizonsend.ion.common.database.Oid
 import net.horizonsend.ion.common.database.schema.economy.CargoCrate
 import net.horizonsend.ion.common.database.schema.economy.CargoCrateShipment
+import net.horizonsend.ion.common.database.schema.economy.CityNPC
 import net.horizonsend.ion.common.database.schema.nations.CapturableStation
 import net.horizonsend.ion.common.database.schema.nations.Nation
 import net.horizonsend.ion.common.database.schema.nations.RegionalObjective
 import net.horizonsend.ion.common.database.schema.nations.RegionalObjectiveType
 import net.horizonsend.ion.common.database.schema.nations.Settlement
 import net.horizonsend.ion.common.database.schema.nations.Territory
-import net.horizonsend.ion.common.database.schema.starships.PlayerStarshipData
 import net.horizonsend.ion.common.extensions.information
 import net.horizonsend.ion.common.extensions.serverError
 import net.horizonsend.ion.common.extensions.userError
@@ -24,6 +24,7 @@ import net.horizonsend.ion.common.utils.text.toComponent
 import net.horizonsend.ion.server.core.IonServerComponent
 import net.horizonsend.ion.server.features.cache.PlayerCache
 import net.horizonsend.ion.server.features.cache.trade.CargoCrates
+import net.horizonsend.ion.server.features.economy.city.CityNPCs
 import net.horizonsend.ion.server.features.economy.city.TradeCities
 import net.horizonsend.ion.server.features.economy.city.TradeCityData
 import net.horizonsend.ion.server.features.economy.city.TradeCityType
@@ -37,12 +38,9 @@ import net.horizonsend.ion.server.features.progression.SLXP
 import net.horizonsend.ion.server.features.progression.achievements.Achievement
 import net.horizonsend.ion.server.features.progression.achievements.rewardAchievement
 import net.horizonsend.ion.server.features.space.Space
-import net.horizonsend.ion.server.features.starship.DeactivatedPlayerStarships
-import net.horizonsend.ion.server.features.starship.StarshipComputers
 import net.horizonsend.ion.server.features.starship.StarshipType
 import net.horizonsend.ion.server.features.starship.TypeCategory
 import net.horizonsend.ion.server.features.starship.active.ActiveControlledStarship
-import net.horizonsend.ion.server.features.starship.active.ActiveStarships
 import net.horizonsend.ion.server.features.world.IonWorld
 import net.horizonsend.ion.server.features.world.IonWorld.Companion.ion
 import net.horizonsend.ion.server.gui.invui.misc.util.input.TextInputMenu.Companion.openInputMenu
@@ -58,9 +56,6 @@ import net.horizonsend.ion.server.miscellaneous.utils.findVaultPayments
 import net.horizonsend.ion.server.miscellaneous.utils.action
 import net.horizonsend.ion.server.miscellaneous.utils.aqua
 import net.horizonsend.ion.server.miscellaneous.utils.bold
-import net.horizonsend.ion.server.miscellaneous.utils.coordinates.Vec3i
-import net.horizonsend.ion.server.miscellaneous.utils.getBlockTypeSafe
-import net.horizonsend.ion.server.miscellaneous.utils.isPilot
 import net.horizonsend.ion.server.miscellaneous.utils.msg
 import net.horizonsend.ion.server.miscellaneous.utils.orNull
 import net.horizonsend.ion.server.miscellaneous.utils.red
@@ -422,39 +417,23 @@ object ShipmentManager : IonServerComponent() {
 		return shipment.to.planetIcon.makeGuiButton { _, _ ->  }
 	}
 
-	private fun hasManualFreightShip(player: Player, origin: Oid<Territory>): Boolean {
-		fun isAtExportCity(ship: PlayerStarshipData): Boolean {
-			if (!JumpFreighterCargoAutomation.canUseFreightShipType(player, ship.starshipType) || !ship.isPilot(player)) return false
-
-			val (x, y, z) = Vec3i(ship.blockKey)
-			return getBlockTypeSafe(player.world, x, y, z) == StarshipComputers.COMPUTER_TYPE &&
-				Regions.findFirstOf<RegionTerritory>(Vec3i(x, y, z).toLocation(player.world))?.id == origin
-		}
-
-		val piloted = ActiveStarships.findByPilot(player)
-		if (piloted != null) {
-			return piloted.world == player.world && JumpFreighterCargoAutomation.canUseFreightShipType(player, piloted.type.name)
-		}
-
-		// Manual buyers can leave their ship at the port before opening the NPC menu.
-		return ActiveStarships.getInWorld(player.world).any { ship ->
-			!ship.hasPendingMovement && !ship.isTeleporting && ship.playerPilot == null &&
-				(ship.data as? PlayerStarshipData)?.let(::isAtExportCity) == true
-		} || DeactivatedPlayerStarships.shipsInWorld(player.world).any { ship ->
-			(ship as? PlayerStarshipData)?.let(::isAtExportCity) == true
-		}
-	}
-
-	private fun manualQuantityRange(player: Player, origin: Oid<Territory>): IntRange {
-		val usesFreightCapacity = hasManualFreightShip(player, origin)
-		val capacity = if (usesFreightCapacity) MANUAL_FREIGHT_PURCHASE_LIMIT else StarshipType.entries
-			.filter { it.canUse(player) && it.typeCategory == TypeCategory.TRADE_SHIP }
-			.maxOfOrNull { it.cargoCapacity(it.maxSize) } ?: 0
-		return shipmentQuantityRange(balancing.generator.minShipmentSize, balancing.generator.maxShipmentSize, capacity, usesFreightCapacity)
+	private fun manualQuantityRange(player: Player): IntRange {
+		val generator = balancing.generator
+		return StarshipType.getUnlockedTypes(player).asSequence()
+			.filter { it.typeCategory == TypeCategory.TRADE_SHIP }
+			.map { type ->
+				shipmentQuantityRange(
+					generator.minShipmentSize,
+					generator.maxShipmentSize,
+					type.cargoCapacity(type.maxSize),
+					useFullCapacity = type == StarshipType.JUMP_FREIGHTER
+				)
+			}
+			.maxByOrNull { it.last } ?: IntRange.EMPTY
 	}
 
 	private fun openAmountPrompt(player: Player, shipment: UnclaimedShipment, ship: ActiveControlledStarship?) {
-		val range = if (ship == null) manualQuantityRange(player, shipment.from.territoryId) else {
+		val range = if (ship == null) manualQuantityRange(player) else {
 			if (!JumpFreighterCargoAutomation.validateExportContext(player, ship, shipment.from)) return
 			shipmentQuantityRange(
 				balancing.generator.minShipmentSize,
@@ -489,17 +468,23 @@ object ShipmentManager : IonServerComponent() {
 		}
 		if (!affordable) return player.userError("You can't afford that shipment! It costs ${cost.toCreditsString()}")
 
-		fun canFulfill(): Boolean {
-			if (!player.isOnline) return false
+		fun purchaseError(): String? {
+			if (!player.isOnline) return "The buyer is no longer online."
 			if (ship != null) {
-				return count >= balancing.generator.minShipmentSize &&
+				val canLoad = count >= balancing.generator.minShipmentSize &&
 					JumpFreighterCargoAutomation.validateExportContext(player, ship, shipment.from) &&
 					JumpFreighterCargoAutomation.canStartLoading(player, ship, count)
+				return if (canLoad) null else "This shipment cannot be purchased here with the current cargo capacity."
 			}
-			return Regions.findFirstOf<RegionTerritory>(player.location)?.id == origin &&
-				count in manualQuantityRange(player, origin)
+			if (!CityNPCs.isTradeNpcAvailable(player.location, CityNPC.Type.EXPORTER, origin)) {
+				return "Return to the exporter for ${shipment.from.displayName} to buy this shipment."
+			}
+			if (count !in manualQuantityRange(player)) {
+				return "This quantity is outside the cargo limits of your unlocked ships."
+			}
+			return null
 		}
-		if (!canFulfill()) return player.userError("This shipment cannot be purchased here with the current cargo capacity.")
+		purchaseError()?.let { return player.userError(it) }
 
 		val reservation = shipment.reservation
 		if (getShipments(origin).none { it === shipment }) return player.userError("This shipment offer has expired.")
@@ -534,7 +519,7 @@ object ShipmentManager : IonServerComponent() {
 				}
 
 				val item = runCatching {
-					if (!canFulfill()) null else createBoxedCrateItem(
+					if (purchaseError() != null) null else createBoxedCrateItem(
 						crateItem = withShipmentItemId(CrateItems[CargoCrates[shipment.crate]], id.toString()),
 						shipment = shipment,
 						shipmentId = id,

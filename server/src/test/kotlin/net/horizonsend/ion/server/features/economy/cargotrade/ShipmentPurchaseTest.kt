@@ -17,6 +17,7 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
 import org.junit.jupiter.params.provider.ValueSource
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -33,12 +34,14 @@ class ShipmentPurchaseTest {
 		assertEquals(ValidatorResult.ValidatorSuccessSingleEntry(count), ShipmentQuantityValidator(range).isValid(count.toString()))
 	}
 
-	@Test
-	fun `manual player purchases retain their limits`() {
-		assertEquals(104, starshipCargoCapacity(22000, 0.706))
-		val manual = ShipmentQuantityValidator(shipmentQuantityRange(1, 219, MANUAL_FREIGHT_PURCHASE_LIMIT, true))
-		assertEquals(ValidatorResult.ValidatorSuccessSingleEntry(1252), manual.isValid("1252"))
-		assertInstanceOf(ValidatorResult.FailureResult::class.java, manual.isValid("1253"))
+	@ParameterizedTest
+	@CsvSource("4500, 2.0, false, 134", "12000, 1.0, false, 109", "32000, 7.0, true, 1252")
+	fun `manual purchases use the unlocked trade ship capacity`(size: Int, multiplier: Double, freight: Boolean, maximum: Int) {
+		val range = shipmentQuantityRange(1, 219, starshipCargoCapacity(size, multiplier), useFullCapacity = freight)
+		assertEquals(1..maximum, range)
+		val validator = ShipmentQuantityValidator(range)
+		assertEquals(ValidatorResult.ValidatorSuccessSingleEntry(maximum), validator.isValid(maximum.toString()))
+		assertInstanceOf(ValidatorResult.FailureResult::class.java, validator.isValid((maximum + 1).toString()))
 	}
 
 	@ParameterizedTest
@@ -199,6 +202,20 @@ class ShipmentPurchaseTest {
 		val seventhDeadline = 7 * CARGO_LOAD_INTERVAL_NANOS
 		assertEquals(firstPlacement + 1_000_000_000L - seventhDeadline, cadence.delayNanos(seventhDeadline))
 		assertEquals(0L, cadence.delayNanos(firstPlacement + 1_000_000_000L))
+	}
+
+	@Test
+	fun `a delayed HUD sample can show seven while physical placements stay within six per second`() {
+		val cadence = CargoLoadCadence(0)
+		val placements = (1L..12L).map { index ->
+			val now = index * CARGO_LOAD_INTERVAL_NANOS
+			assertEquals(0L, cadence.delayNanos(now))
+			assertTrue(cadence.placed(now) <= 6)
+			now
+		}
+		val firstDisplay = 150_000_000L
+		val nextDisplay = firstDisplay + 1_050_000_000L
+		assertEquals(7, placements.count { it > firstDisplay && it <= nextDisplay })
 	}
 
 	@Test

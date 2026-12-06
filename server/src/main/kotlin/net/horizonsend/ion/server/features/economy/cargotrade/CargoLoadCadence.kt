@@ -20,12 +20,14 @@ internal class CargoLoadCadence(startNanos: Long) {
 		return maxOf(0L, nextLoadAt - nowNanos, rateLimitDelay)
 	}
 
-	fun placed(nowNanos: Long) {
+	fun placed(nowNanos: Long): Int {
 		// Keep the deadline through small delays. Discard missed intervals after a stall instead of catching up.
 		if (nowNanos - nextLoadAt >= CARGO_LOAD_INTERVAL_NANOS) nextLoadAt = nowNanos
 		nextLoadAt += CARGO_LOAD_INTERVAL_NANOS
+		val rollingCount = recentPlacements.count { nowNanos - it < NANOS_PER_SECOND } + 1
 		if (recentPlacements.size == CARGO_LOADS_PER_SECOND) recentPlacements.removeFirst()
 		recentPlacements.addLast(nowNanos)
+		return rollingCount
 	}
 }
 
