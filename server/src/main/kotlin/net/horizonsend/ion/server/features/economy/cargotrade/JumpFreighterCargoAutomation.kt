@@ -1,5 +1,7 @@
 package net.horizonsend.ion.server.features.economy.cargotrade
 
+import com.destroystokyo.paper.event.server.ServerTickEndEvent
+import com.google.common.cache.CacheBuilder
 import net.horizonsend.ion.common.database.Oid
 import net.horizonsend.ion.common.database.schema.economy.CityNPC
 import net.horizonsend.ion.common.database.schema.economy.CargoCrateShipment
@@ -10,8 +12,8 @@ import net.horizonsend.ion.common.extensions.userError
 import net.horizonsend.ion.server.IonServer
 import net.horizonsend.ion.server.core.IonServerComponent
 import net.horizonsend.ion.server.features.economy.city.CityNPCs
-import net.horizonsend.ion.server.features.economy.city.TradeCities
 import net.horizonsend.ion.server.features.economy.city.TradeCityData
+import net.horizonsend.ion.server.features.economy.city.TradeNpcLookup
 import net.horizonsend.ion.server.features.cache.trade.CargoCrates
 import net.horizonsend.ion.server.features.economy.cargotrade.ShipmentManager.getShipmentItemId
 import net.horizonsend.ion.server.features.gui.GuiText
@@ -71,8 +73,9 @@ import java.util.UUID
  * Runs shipment operations for the Cargo Placer terminal and the ship's own cargo slots.
  */
 object JumpFreighterCargoAutomation : IonServerComponent() {
-	private const val NPC_RANGE_SQUARED = 200.0 * 200.0
 	private const val DISPLAY_INTERVAL_NANOS = 1_000_000_000L
+	private val loadingCadence = CacheBuilder.newBuilder().expireAfterAccess(1, TimeUnit.MINUTES)
+		.build<Oid<*>, CargoLoadCadence>()
 	private val ACTIVE_STATUSES = setOf(OperationStatus.LOADING, OperationStatus.UNLOADING)
 	private val ACTIVE_STATUS_NAMES = ACTIVE_STATUSES.mapTo(mutableSetOf()) { it.name }
 	private val integrations = ConcurrentHashMap<Oid<*>, CargoIntegration>()
@@ -113,7 +116,6 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 		val items: List<ItemStack>,
 		val slots: List<CargoSlot>,
 		val importSession: ShipmentManager.JumpFreighterImportSession? = null,
-		var nextLoadAtNanos: Long = 0L,
 		var ready: Boolean = true,
 		val timing: CargoProgressTiming = CargoProgressTiming(
 			System.nanoTime(),
@@ -169,6 +171,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 			}
 		}
 		runtimes.clear()
+		loadingCadence.invalidateAll()
 		loadTickets.keys.toList().forEach(::releaseLoadChunks)
 		pendingOperations.clear()
 		checkingRecoveries.clear()
@@ -314,7 +317,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 
 	fun validateExportContext(player: Player, ship: ActiveControlledStarship, city: TradeCityData): Boolean {
 		if (!validateAccess(player, ship) || ActiveStarships[ship.dataId] !== ship) return false
-		return nearbyCity(player, CityNPC.Type.EXPORTER)?.territoryId == city.territoryId
+		return findNearbyNpc(player, CityNPC.Type.EXPORTER)?.territoryId == city.territoryId
 	}
 
 	/** Places crates only after the paid operation is saved. */
@@ -348,7 +351,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 		if (existing != null && existing.status in ACTIVE_STATUS_NAMES) return false
 		if (!retainLoadChunks(ship, integration, slots)) return false
 		operationStates[key] = state
-		val runtime = RuntimeOperation(ship, integration, state, items, slots, nextLoadAtNanos = nextCargoLoadAt(System.nanoTime()), ready = false)
+		val runtime = RuntimeOperation(ship, integration, state, items, slots, ready = false)
 		runtimes[key] = runtime
 		operations[key] = snapshot(state)
 		val persistedState = state.copy(slotKeys = state.slotKeys.toList(), queuedItems = state.queuedItems.toList())
@@ -525,7 +528,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 		slots.take(actual).forEach { slot -> ship.blocks.add(blockKey(slot.crate.x, slot.crate.y, slot.crate.z)) }
 		if (actual > 0) ship.calculateHitbox()
 		integrations[key] = integration
-		val runtime = RuntimeOperation(ship, integration, state, items, slots, nextLoadAtNanos = nextCargoLoadAt(System.nanoTime()), ready = false)
+		val runtime = RuntimeOperation(ship, integration, state, items, slots, ready = false)
 		runtimes[key] = runtime
 		operations[key] = snapshot(state)
 		persist(state) { saved ->
@@ -559,20 +562,12 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 		gui.setItem(4, statusButton(key))
 		gui.setItem(11, text("IMPORT", NamedTextColor.GREEN).toItemStack(Material.HOPPER).makeGuiButton { _, viewer ->
 			if (!revalidate(viewer, ship)) return@makeGuiButton
-			val importer = findNearbyNpc(viewer, CityNPC.Type.IMPORTER)
-			if (importer == null) {
-				viewer.userError("No unambiguous importer is within 200 blocks.")
-				return@makeGuiButton
-			}
-			if (!startUnloading(viewer, ship, integration, importer)) viewer.userError("No eligible cargo can be imported at ${importer.displayName}.")
+			val importer = findNearbyNpc(viewer, CityNPC.Type.IMPORTER, reportFailure = true) ?: return@makeGuiButton
+			startUnloading(viewer, ship, integration, importer)
 		})
 		gui.setItem(13, text("EXPORT", NamedTextColor.GOLD).toItemStack(Material.CHEST).makeGuiButton { _, viewer ->
 			if (!revalidate(viewer, ship)) return@makeGuiButton
-			val exporter = findNearbyNpc(viewer, CityNPC.Type.EXPORTER)
-			if (exporter == null) {
-				viewer.userError("No exporter is within 200 blocks.")
-				return@makeGuiButton
-			}
+			val exporter = findNearbyNpc(viewer, CityNPC.Type.EXPORTER, reportFailure = true) ?: return@makeGuiButton
 			if (!validateExportContext(viewer, ship, exporter)) {
 				viewer.userError("The exporter could not be validated for this ship.")
 				return@makeGuiButton
@@ -642,33 +637,26 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 		return true
 	}
 
-	private fun findNearbyNpc(player: Player, type: CityNPC.Type): TradeCityData? {
-		return CityNPCs.manager.allNPCs().asSequence()
-			.filter { CityNPCs.getCityNpcType(it) == type }
-			.filter { it.isSpawned && it.entity.world.uid == player.world.uid }
-			.filter { it.entity.location.distanceSquared(player.location) <= NPC_RANGE_SQUARED }
-			.mapNotNull { npc ->
-				val territory = net.horizonsend.ion.server.features.nations.region.Regions
-					.findFirstOf<net.horizonsend.ion.server.features.nations.region.types.RegionTerritory>(npc.storedLocation)
-				territory?.let(TradeCities::getIfCity)
+	private fun findNearbyNpc(player: Player, type: CityNPC.Type, reportFailure: Boolean = false): TradeCityData? =
+		when (val lookup = CityNPCs.findNearbyTradeNpc(player.location, type)) {
+			is TradeNpcLookup.Found -> lookup.city
+			is TradeNpcLookup.Unavailable -> {
+				if (reportFailure) player.userError(lookup.message(type))
+				null
 			}
-			.distinctBy { it.territoryId }
-			.singleOrNull()
-	}
+		}
 
-	private fun nearbyCity(player: Player, type: CityNPC.Type): TradeCityData? = findNearbyNpc(player, type)
+	private fun importerAvailable(city: TradeCityData, player: Player): Boolean =
+		player.isOnline && CityNPCs.isTradeNpcAvailable(player.location, CityNPC.Type.IMPORTER, city.territoryId)
 
-	private fun importerAvailable(city: TradeCityData, player: Player): Boolean = CityNPCs.manager.allNPCs().any { npc ->
-		if (!player.isOnline || CityNPCs.getCityNpcType(npc) != CityNPC.Type.IMPORTER || !npc.isSpawned || npc.entity.world != player.world) return@any false
-		if (npc.entity.location.distanceSquared(player.location) > NPC_RANGE_SQUARED) return@any false
-		val territory = net.horizonsend.ion.server.features.nations.region.Regions
-			.findFirstOf<net.horizonsend.ion.server.features.nations.region.types.RegionTerritory>(npc.storedLocation)
-		territory?.id == city.territoryId
-	}
-
-	private fun startUnloading(player: Player, ship: ActiveControlledStarship, integration: CargoIntegration, importer: TradeCityData): Boolean {
+	private fun startUnloading(player: Player, ship: ActiveControlledStarship, integration: CargoIntegration, importer: TradeCityData) {
 		val key = ship.dataId
-		if (!initialized || operationNeedsReconciliation(key) || ship.hasPendingMovement || ship.isTeleporting || operations[key]?.status in ACTIVE_STATUSES || operationStates[key]?.status in ACTIVE_STATUS_NAMES || key in pendingOperations) return false
+		if (!initialized || operationNeedsReconciliation(key) || ship.hasPendingMovement || ship.isTeleporting ||
+			isOperationActive(ship) || operationStates[key]?.status in ACTIVE_STATUS_NAMES
+		) {
+			player.userError("This ship cannot start an import while moving or while a cargo operation is active or unresolved.")
+			return
+		}
 		val request = UUID.randomUUID()
 		pendingOperations[key] = request
 		val candidates = discoverShipSlots(ship).mapNotNull { slot ->
@@ -680,7 +668,8 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 		}.distinctBy { (_, slot) -> slot.crate }
 		if (candidates.isEmpty()) {
 			pendingOperations.remove(key, request)
-			return false
+			player.userError("There are no eligible shipment crates for ${importer.displayName} aboard this ship.")
+			return
 		}
 		val sources = candidates.map { (item, slot) ->
 			val id = getShipmentItemId(item)!!
@@ -710,10 +699,16 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 			if (pendingOperations[key] != request) return@prepareJumpFreighterImport
 			if (session == null || session.total == 0) {
 				pendingOperations.remove(key, request)
-				if (player.isOnline) player.userError(error ?: "No crates for ${importer.displayName} passed shipment validation.")
+				if (player.isOnline) player.userError(error ?: "There are no eligible shipment crates for ${importer.displayName} aboard this ship.")
 				return@prepareJumpFreighterImport
 			}
-			if (!player.isOnline || !revalidate(player, ship) || nearbyCity(player, CityNPC.Type.IMPORTER)?.territoryId != importer.territoryId) {
+			if (!player.isOnline || !revalidate(player, ship)) {
+				pendingOperations.remove(key, request)
+				return@prepareJumpFreighterImport
+			}
+			val currentImporter = findNearbyNpc(player, CityNPC.Type.IMPORTER, reportFailure = true)
+			if (currentImporter?.territoryId != importer.territoryId) {
+				if (currentImporter != null) player.userError("The importer for ${importer.displayName} is no longer in range.")
 				pendingOperations.remove(key, request)
 				return@prepareJumpFreighterImport
 			}
@@ -739,7 +734,6 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 			}
 			runCatching { updateDisplays(key) }.onFailure { log.warn("Unable to refresh freight displays for $key", it) }
 		}
-		return true
 	}
 
 	private fun emptyValidSlots(ship: ActiveControlledStarship, slots: List<CargoSlot>): List<CargoSlot> = slots.filter { slot ->
@@ -818,24 +812,40 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 				runCatching { updateDisplays(key) }.onFailure { log.warn("Unable to refresh freight displays for $key", it) }
 			}
 		}
-		operationLoop@ for ((key, runtime) in runtimes) try {
-			if (!runtime.ready) continue
+		runtimes.forEach(::processOperation)
+	}
+
+	@EventHandler(priority = EventPriority.MONITOR)
+	fun onCargoLoadTickEnd(event: ServerTickEndEvent) {
+		if (!initialized) return
+		for ((key, runtime) in runtimes) {
+			if (!runtime.ready || runtime.state.status != OperationStatus.LOADING.name) continue
+			val cadence = loadingCadence.getIfPresent(key) ?: continue
+			runCargoLoadBeforeNextTick(IonServer, event, cadence.delayNanos(System.nanoTime())) {
+				if (runtimes[key] === runtime) processOperation(key, runtime)
+			}
+		}
+	}
+
+	private fun processOperation(key: Oid<*>, runtime: RuntimeOperation) {
+		if (!runtime.ready) return
+		try {
 			if (ActiveStarships[runtime.ship.dataId] !== runtime.ship || runtime.ship.isExploding || runtime.integration.sign() == null) {
 				val sign = runtime.integration.pos
 				val loaded = runtime.ship.world.isChunkLoaded(sign.x shr 4, sign.z shr 4)
 				if (runtime.state.operationType == OperationType.LOADING.name && !runtime.ship.isExploding && !loaded) interruptLoading(key)
 				else failOperation(key, reviewLoading = true)
-				continue@operationLoop
+				return
 			}
 			if (runtime.state.status == OperationStatus.UNLOADING.name) {
 				val session = runtime.importSession
 				if (session == null) {
 					failOperation(key, false)
-					continue@operationLoop
+					return
 				}
 				if (session.processed >= session.total) {
 					completeOperation(key, runtime)
-					continue@operationLoop
+					return
 				}
 				runtime.ready = false
 				session.processNextAsync {
@@ -861,18 +871,21 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 						failOperation(key, false)
 					}
 				}
-				continue@operationLoop
+				return
 			}
-			if (runtime.state.status != OperationStatus.LOADING.name || System.nanoTime() < runtime.nextLoadAtNanos) continue@operationLoop
+			if (runtime.state.status != OperationStatus.LOADING.name) return
 			if (runtime.state.processed >= runtime.state.total) {
 				completeOperation(key, runtime)
-				continue@operationLoop
+				return
 			}
+			val now = System.nanoTime()
+			val cadence = loadingCadence.get(key) { CargoLoadCadence(now) }
+			if (cadence.delayNanos(now) > 0L) return
 			val index = runtime.state.processed
 			val slot = runtime.slots[index]
 			if (!cargoSlotChunksLoaded(runtime.ship.world, slot)) {
 				interruptLoading(key)
-				continue@operationLoop
+				return
 			}
 			val existing = readCrate(runtime.ship, slot)
 			val alreadyPlaced = existing != null && getShipmentItemId(existing) == runtime.state.shipmentId &&
@@ -885,13 +898,14 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 			if (!alreadyPlaced && (existing != null || !placeCrate(runtime.ship, slot, item))) {
 				log.warn("Jump Freighter cargo slot became invalid for ship ${runtime.ship.dataId}; stopping loading safely")
 				failOperation(key, reviewLoading = true)
-				continue@operationLoop
+				return
 			}
 			if (alreadyPlaced) runtime.ship.blocks.add(blockKey(slot.crate.x, slot.crate.y, slot.crate.z))
-			runtime.timing.recordProgress(System.nanoTime(), 1)
+			val placedAt = System.nanoTime()
+			cadence.placed(placedAt)
+			runtime.timing.recordProgress(placedAt, 1)
 			runtime.state.processed++
 			runtime.state.updatedAtMillis = System.currentTimeMillis()
-			runtime.nextLoadAtNanos = nextCargoLoadAt(System.nanoTime())
 			operations[key] = snapshot(runtime.state)
 			runtime.ready = false
 			persist(runtime.state) { saved ->

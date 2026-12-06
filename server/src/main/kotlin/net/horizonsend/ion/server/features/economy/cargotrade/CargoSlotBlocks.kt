@@ -61,8 +61,3 @@ internal fun reserveNonAdjacentSlots(candidates: List<CargoSlot>, count: Int): L
 	}
 	return selected
 }
-
-/** The next load is spaced from the actual placement, so lag never produces catch-up bursts. */
-internal const val CARGO_LOAD_INTERVAL_NANOS = (1_000_000_000L + 5L) / 6L
-
-internal fun nextCargoLoadAt(placedAtNanos: Long): Long = placedAtNanos + CARGO_LOAD_INTERVAL_NANOS

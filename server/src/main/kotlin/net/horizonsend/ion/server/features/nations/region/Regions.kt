@@ -225,6 +225,8 @@ object Regions : IonServerComponent() {
 
 	operator fun <B : Region<*>> get(id: Oid<*>): B = cache[id] ?: error("$id is not cached!")
 
+	internal fun getTerritory(id: Oid<Territory>): RegionTerritory? = cache.get<Region<*>>(id) as? RegionTerritory
+
 	fun <T : Region<*>> getAllOf(clazz: KClass<T>): Iterable<T> = cache.getAllOf(clazz)
 
 	inline fun <reified T : Region<*>> getAllOf(): Iterable<T> = getAllOf(T::class)

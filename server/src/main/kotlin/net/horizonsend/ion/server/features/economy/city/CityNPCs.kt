@@ -7,18 +7,20 @@ import net.citizensnpcs.trait.SkinTrait
 import net.horizonsend.ion.common.database.Oid
 import net.horizonsend.ion.common.database.schema.economy.CityNPC
 import net.horizonsend.ion.common.database.schema.nations.Territory
+import net.horizonsend.ion.common.extensions.userError
 import net.horizonsend.ion.server.configuration.ConfigurationFiles
 import net.horizonsend.ion.server.core.IonServerComponent
 import net.horizonsend.ion.server.features.economy.bazaar.Bazaars
 import net.horizonsend.ion.server.features.economy.bazaar.Merchants
 import net.horizonsend.ion.server.features.economy.cargotrade.ShipmentManager
 import net.horizonsend.ion.server.features.nations.region.Regions
-import net.horizonsend.ion.server.features.nations.region.types.RegionTerritory
 import net.horizonsend.ion.server.features.npcs.NPCManager
 import net.horizonsend.ion.server.features.npcs.isCitizensLoaded
+import net.horizonsend.ion.server.miscellaneous.utils.InteractionDebounce
 import net.horizonsend.ion.server.miscellaneous.utils.SLTextStyle
 import net.horizonsend.ion.server.miscellaneous.utils.Skins
 import net.horizonsend.ion.server.miscellaneous.utils.Tasks
+import org.bukkit.Bukkit
 import org.bukkit.Location
 import org.bukkit.World
 import org.bukkit.entity.Player
@@ -32,7 +34,8 @@ import java.util.UUID
 object CityNPCs : IonServerComponent(true) {
 	val manager = NPCManager(log, "CityNPCs")
 
-	private val npcTypeMap = mutableMapOf<UUID, CityNPC.Type>()
+	private val registrations = mutableMapOf<UUID, Registration>()
+	private val npcClicks = InteractionDebounce<UUID>(quietTicks = 3)
 
 	// keep track of territories with bazaar npcs
 	var BAZAAR_CITY_TERRITORIES: Set<Oid<Territory>> = setOf()
@@ -52,17 +55,21 @@ object CityNPCs : IonServerComponent(true) {
 	override fun onDisable() {
 		// Citizens doesn't clear entities properly on reload.
 		// Our plugins are reload safe, so we must do it manually.
+		registrations.clear()
 		manager.disableRegistry()
 	}
 
-	fun getCityNpcType(npc: NPC): CityNPC.Type? = npcTypeMap[npc.uniqueId]
+	private data class Registration(
+		val type: CityNPC.Type,
+		val territory: Oid<Territory>,
+		var npc: NPC? = null
+	)
 
 	private data class NpcInfo(
 		val id: Oid<CityNPC>,
-		val name: String,
+		val registration: Registration,
 		val location: Location,
-		val type: CityNPC.Type,
-		val skin: Skins.SkinData
+		val skin: Skins.SkinData?
 	)
 
 	/**
@@ -82,60 +89,40 @@ object CityNPCs : IonServerComponent(true) {
 
 		val newBazaarTerritories = mutableSetOf<Oid<Territory>>()
 
-		val npcInfo: List<NpcInfo> = CityNPC.all().toList().mapNotNull { npc ->
-			val id = npc._id
-
-			val type: CityNPC.Type = npc.type
-
-			val name: String = type.displayName
-
-			val territoryId: Oid<Territory> = npc.territory
-			if (type == CityNPC.Type.BAZAAR) {
-				newBazaarTerritories.add(territoryId)
-			}
-
-			val territory: RegionTerritory = Regions[territoryId]
-
-			val world: World = territory.bukkitWorld ?: return@mapNotNull null
-
-			val x: Double = npc.x
-			val y: Double = npc.y
-			val z: Double = npc.z
-			val location = Location(world, x, y, z)
-
-			val skin = Skins.SkinData.fromBytes(npc.skinData)
-
-			return@mapNotNull NpcInfo(id, name, location, type, skin)
+		val npcInfo = CityNPC.all().map { npc ->
+			if (npc.type == CityNPC.Type.BAZAAR) newBazaarTerritories.add(npc.territory)
+			val territory = Regions.getTerritory(npc.territory)
+			val world: World? = territory?.bukkitWorld
+			if (world == null) log.warn("Cannot spawn city NPC ${npc._id} (${npc.type}): " +
+				(territory?.let { "world ${it.world} is unloaded" } ?: "territory ${npc.territory} is missing"))
+			val skin = world?.let { Skins.SkinData.fromBytes(npc.skinData) }
+			NpcInfo(npc._id, Registration(npc.type, npc.territory), Location(world, npc.x, npc.y, npc.z), skin)
 		}
 
 		BAZAAR_CITY_TERRITORIES = newBazaarTerritories
 
 		Tasks.sync {
-			npcTypeMap.clear()
+			registrations.clear()
 			manager.clearNPCs()
 
 			val spawned = mutableSetOf<Oid<CityNPC>>()
 
 			// create new NPCs and update the ID list
 			npcInfo.forEachIndexed { index, info: NpcInfo ->
-				val location = info.location
-
-				val npc = manager.createNPC(
-					"${SLTextStyle.GOLD}${info.name}",
-					UUID.randomUUID(),
+				val uuid = UUID.randomUUID()
+				val registration = info.registration
+				registrations[uuid] = registration
+				val skin = info.skin ?: return@forEachIndexed
+				val name = registration.type.displayName
+				registration.npc = manager.createNPC(
+					"${SLTextStyle.GOLD}$name",
+					uuid,
 					1000 + index,
-					location,
-					preCheck@{
-						if (!spawned.add(info.id)) {
-							log.warn("Spawn task called more than once for city NPC $info")
-							return@preCheck false
-						}
-
-						true
-					}
+					info.location,
+					preCheck = { registrations[uuid] === registration && spawned.add(info.id) }
 				) { npc ->
 					npc.getOrAddTrait(SkinTrait::class.java).apply {
-						setSkinPersistent(info.name, info.skin.signature, info.skin.value)
+						setSkinPersistent(name, skin.signature, skin.value)
 					}
 
 					npc.getOrAddTrait(LookClose::class.java).apply {
@@ -143,37 +130,48 @@ object CityNPCs : IonServerComponent(true) {
 						setRealisticLooking(true)
 					}
 
-					npcTypeMap[npc.uniqueId] = info.type
-
 					npc.isProtected = true
 				}
 
-				log.debug("Created NPC ${npc.uniqueId} (${npc.name})")
+				log.debug("Registered city NPC ${info.id} ($uuid, $name) for territory ${registration.territory} at ${info.location}")
 			}
 
 			callback()
 		}
 	}
 
-	/**
-	 * Open shipment dialog when players click importer NPCs.
-	 */
-	@EventHandler(priority = EventPriority.LOWEST)
+	internal fun findNearbyTradeNpc(location: Location, type: CityNPC.Type): TradeNpcLookup =
+		selectTradeNpc(registrations.values.asSequence().filter { it.type == type }.map { resolve(it, location) })
+
+	internal fun isTradeNpcAvailable(location: Location, type: CityNPC.Type, territory: Oid<Territory>): Boolean =
+		registrations.values.any {
+			it.type == type && it.territory == territory && resolve(it, location) is TradeNpcLookup.Found
+		}
+
+	private fun resolve(registration: Registration, location: Location): TradeNpcLookup {
+		// A trade-world NPC can be registered to its backing territory from outside the normal territory polygon.
+		val territory = Regions.getTerritory(registration.territory)
+		val liveLocation = registration.npc?.takeIf { it.isSpawned }?.entity?.location
+		return resolveTradeNpc(location, liveLocation, territory?.world, territory?.let(TradeCities::getIfCity))
+	}
+
+	@EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
 	fun onClickNPC(event: NPCRightClickEvent) {
 		if (!ConfigurationFiles.featureFlags().economy) return
 
 		val player: Player = event.clicker
 		val npc: NPC = event.npc
-		log.info("clicked ${player.name} clicked npc ${npc.name}")
-
-		val type: CityNPC.Type = getCityNpcType(npc) ?: return
-		log.info("type $type")
-
-		val territory = Regions.findFirstOf<RegionTerritory>(npc.storedLocation) ?: return
-		log.info("Territory: ${territory.name}")
-
-		val cityInfo: TradeCityData = TradeCities.getIfCity(territory) ?: return
-		log.info("Trade city: $cityInfo")
+		val registration = registrations[npc.uniqueId] ?: return
+		if (!npcClicks.accept(Bukkit.getCurrentTick(), player.uniqueId, npc.uniqueId)) return
+		val type = registration.type
+		val cityInfo = when (val lookup = resolve(registration, player.location)) {
+			is TradeNpcLookup.Found -> lookup.city
+			is TradeNpcLookup.Unavailable -> {
+				player.userError(lookup.message(type))
+				return
+			}
+		}
+		log.info("${player.name} clicked $type at ${cityInfo.displayName}")
 
 		when (type) {
 			CityNPC.Type.EXPORTER -> ShipmentManager.openShipmentSelectMenu(player, cityInfo)

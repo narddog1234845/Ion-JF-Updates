@@ -3,10 +3,10 @@ package net.horizonsend.ion.server.features.economy.cargotrade
 import net.horizonsend.ion.server.features.economy.cargotrade.JumpFreighterCargoAutomation.CargoSlot
 import net.horizonsend.ion.server.features.economy.cargotrade.JumpFreighterCargoAutomation.OperationStatus
 import net.horizonsend.ion.server.features.economy.cargotrade.JumpFreighterCargoAutomation.OperationType
-import net.horizonsend.ion.server.features.multiblock.type.starship.CargoPlacerInteractions
 import net.horizonsend.ion.server.features.starship.hasFreightCapacity
 import net.horizonsend.ion.server.features.starship.starshipCargoCapacity
 import net.horizonsend.ion.server.gui.invui.misc.util.input.validator.ValidatorResult
+import net.horizonsend.ion.server.miscellaneous.utils.InteractionDebounce
 import net.horizonsend.ion.server.miscellaneous.utils.coordinates.Vec3i
 import org.bukkit.Location
 import org.bukkit.block.BlockFace
@@ -67,7 +67,7 @@ class ShipmentPurchaseTest {
 
 	@Test
 	fun `detection and use share the same sign gesture across adjacent ticks`() {
-		val clicks = CargoPlacerInteractions()
+		val clicks = InteractionDebounce<Location>(quietTicks = 5)
 		val player = UUID.randomUUID()
 		val sign = Location(null, 4.0, 100.0, 8.0)
 		assertTrue(clicks.accept(100, player, sign))
@@ -162,12 +162,43 @@ class ShipmentPurchaseTest {
 	}
 
 	@Test
-	fun `loading permits six crates per second without catching up after a stalled tick`() {
-		val first = 1_000L
-		val seventh = generateSequence(first, ::nextCargoLoadAt).elementAt(6)
-		assertTrue(seventh - first > 1_000_000_000L)
-		val delayedPlacement = seventh + 4_000_000_000L
-		assertTrue(nextCargoLoadAt(delayedPlacement) - delayedPlacement >= 166_666_667L)
+	fun `loading places six crates per second when checkpoints arrive within two ticks`() {
+		val cadence = CargoLoadCadence(0)
+		var acknowledgedAt = 0L
+		val placements = (1..1260).map {
+			val now = acknowledgedAt + cadence.delayNanos(acknowledgedAt)
+			cadence.placed(now)
+			acknowledgedAt = now + 100_000_000L
+			now
+		}
+		assertEquals(166_666_667L, placements.first())
+		assertEquals(210_000L, TimeUnit.NANOSECONDS.toMillis(placements.last()))
+		assertTrue(placements.windowed(7).all { it.last() - it.first() >= 1_000_000_000L })
+	}
+
+	@Test
+	fun `loading discards missed time after a delayed checkpoint`() {
+		val cadence = CargoLoadCadence(0)
+		cadence.placed(CARGO_LOAD_INTERVAL_NANOS)
+		val delayedAcknowledgement = 5_000_000_000L
+		assertEquals(0L, cadence.delayNanos(delayedAcknowledgement))
+		cadence.placed(delayedAcknowledgement)
+		assertEquals(CARGO_LOAD_INTERVAL_NANOS, cadence.delayNanos(delayedAcknowledgement))
+	}
+
+	@Test
+	fun `loading keeps its deadline through small delays and enforces six in a rolling second`() {
+		val cadence = CargoLoadCadence(0)
+		val firstPlacement = CARGO_LOAD_INTERVAL_NANOS + 10_000_000L
+		cadence.placed(firstPlacement)
+		for (position in 2L..6L) {
+			val deadline = position * CARGO_LOAD_INTERVAL_NANOS
+			assertEquals(0L, cadence.delayNanos(deadline))
+			cadence.placed(deadline)
+		}
+		val seventhDeadline = 7 * CARGO_LOAD_INTERVAL_NANOS
+		assertEquals(firstPlacement + 1_000_000_000L - seventhDeadline, cadence.delayNanos(seventhDeadline))
+		assertEquals(0L, cadence.delayNanos(firstPlacement + 1_000_000_000L))
 	}
 
 	@Test

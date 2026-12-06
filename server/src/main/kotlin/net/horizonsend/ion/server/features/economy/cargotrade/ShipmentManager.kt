@@ -235,14 +235,15 @@ object ShipmentManager : IonServerComponent() {
 				Tasks.sync {
 					val eligible = sources.filter { source ->
 						val delivery = source.item()?.let(::getShipmentItemId)?.let(deliveries::get)
-						delivery?.destinationCity?.territoryId == city.territoryId
+						delivery != null && delivery.destinationCity.territoryId == city.territoryId &&
+							delivery.oldDeliveredCrates < delivery.totalCrates
 					}
 					if (eligible.isEmpty()) callback(null, null)
 					else callback(JumpFreighterImportSession(player, city, eligible, deliveries, canContinue), null)
 				}
 			} catch (exception: Throwable) {
 				log.error("Unable to validate Jump Freighter shipment destinations for ${city.displayName}", exception)
-				Tasks.sync { callback(null, null) }
+				Tasks.sync { callback(null, "Unable to verify shipments for ${city.displayName}. Try again shortly.") }
 			}
 		}
 	}
@@ -845,6 +846,7 @@ object ShipmentManager : IonServerComponent() {
 				log.warn("${player.name} has a crate with shipment id $id, but that id isn't in the database!")
 				return@mapNotNull null
 			}
+			if (automated && shipment.destinationTerritory != city.territoryId) return@mapNotNull null
 
 			val crateId = shipment.crate
 			val crate = CargoCrates[crateId]
@@ -863,7 +865,6 @@ object ShipmentManager : IonServerComponent() {
 				return@mapNotNull null
 			}
 
-			if (automated && to.territoryId != city.territoryId) return@mapNotNull null
 			val isReturn = !automated && from.territoryId == city.territoryId
 
 			if (to.territoryId != city.territoryId && !isReturn) {

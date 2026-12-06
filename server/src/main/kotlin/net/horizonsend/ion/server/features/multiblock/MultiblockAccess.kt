@@ -13,13 +13,13 @@ import net.horizonsend.ion.server.features.multiblock.MultiblockEntities.removeM
 import net.horizonsend.ion.server.features.multiblock.entity.MultiblockEntity
 import net.horizonsend.ion.server.features.multiblock.type.EntityMultiblock
 import net.horizonsend.ion.server.features.multiblock.type.InteractableMultiblock
-import net.horizonsend.ion.server.features.multiblock.type.starship.CargoPlacerInteractions
 import net.horizonsend.ion.server.features.multiblock.type.starship.CargoPlacerMultiblock
 import net.horizonsend.ion.server.features.world.IonWorld.Companion.ion
 import net.horizonsend.ion.server.miscellaneous.registrations.persistence.NamespacedKeys.MULTIBLOCK
 import net.horizonsend.ion.server.miscellaneous.utils.ADJACENT_BLOCK_FACES
 import net.horizonsend.ion.server.miscellaneous.utils.CARDINAL_BLOCK_FACES
 import net.horizonsend.ion.server.miscellaneous.utils.Tasks
+import net.horizonsend.ion.server.miscellaneous.utils.InteractionDebounce
 import net.horizonsend.ion.server.miscellaneous.utils.coordinates.Vec3i
 import net.horizonsend.ion.server.miscellaneous.utils.getBlockDataSafe
 import net.horizonsend.ion.server.miscellaneous.utils.getBlockIfLoaded
@@ -29,6 +29,7 @@ import net.horizonsend.ion.server.miscellaneous.utils.getRelativeIfLoaded
 import net.horizonsend.ion.server.miscellaneous.utils.isSign
 import net.kyori.adventure.audience.Audience
 import org.bukkit.Bukkit
+import org.bukkit.Location
 import org.bukkit.World
 import org.bukkit.block.Block
 import org.bukkit.block.BlockFace
@@ -48,7 +49,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.jvm.optionals.getOrNull
 
 object MultiblockAccess : IonServerComponent() {
-	private val cargoPlacerInteractions = CargoPlacerInteractions()
+	private val cargoPlacerInteractions = InteractionDebounce<Location>(quietTicks = 5)
 	private val multiblockOriginCache: MutableMap<World, LoadingCache<Pair<Vec3i, BlockFace>, Optional<Multiblock>>> = mutableMapOf()
 	/** Provides the means to access the multiblock origin cache from the sign position */
 	private data class StructureLocator(val structureDirection: BlockFace, val structureOrigin: Vec3i)

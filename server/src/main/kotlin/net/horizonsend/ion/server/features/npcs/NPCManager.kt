@@ -33,13 +33,14 @@ class NPCManager(private val logger: Logger, val name: String) {
 
 		enabled = false
 		clearNPCs()
+		CitizensAPI.removeNamedNPCRegistry(name)
+		registries.remove(npcRegistry)
 	}
 
 	fun clearNPCs() {
 		if (::npcRegistry.isInitialized) {
 			npcRegistry.toList().forEach(NPC::destroy)
 			npcRegistry.deregisterAll()
-			CitizensAPI.removeNamedNPCRegistry(name)
 		}
 	}
 
