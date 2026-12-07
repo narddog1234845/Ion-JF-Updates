@@ -6,6 +6,7 @@ import net.horizonsend.ion.server.command.admin.debugRed
 import net.horizonsend.ion.server.features.player.NewPlayerProtection.hasProtection
 import net.horizonsend.ion.server.core.IonServerComponent
 import net.horizonsend.ion.server.features.cache.PlayerSettingsCache.getSettingOrThrow
+import net.horizonsend.ion.server.features.economy.cargotrade.FreightDebug
 //import net.horizonsend.ion.server.features.nations.NationBuffTypes
 import net.horizonsend.ion.server.features.nations.utils.isNPC
 import net.horizonsend.ion.server.features.starship.Starship
@@ -107,7 +108,10 @@ object StarshipShields : IonServerComponent() {
 
 		onShieldImpact(location.toCenterLocation(), blockList, power)
 
-		if (LAST_EXPLOSION_ABSORBED) event.isCancelled = true
+		if (LAST_EXPLOSION_ABSORBED) {
+			event.isCancelled = true
+			FreightDebug.recordCancellation(event, "upstream Ion StarshipShields.handleExplosion")
+		}
 	}
 
 	private fun getExplosionPower(center: Block, blockList: List<Block>): Double {

@@ -12,6 +12,7 @@ import net.horizonsend.ion.server.features.multiblock.util.PrepackagedPreset
 import net.horizonsend.ion.server.features.starship.active.ActiveControlledStarship
 import net.horizonsend.ion.server.features.starship.active.ActiveStarships
 import net.horizonsend.ion.server.miscellaneous.utils.coordinates.RelativeFace
+import net.horizonsend.ion.server.miscellaneous.utils.coordinates.Vec3i
 import net.horizonsend.ion.server.miscellaneous.utils.getFacing
 import net.kyori.adventure.text.Component.text
 import net.kyori.adventure.text.format.NamedTextColor.AQUA
@@ -94,5 +95,10 @@ object CargoPlacerMultiblock : Multiblock(), InteractableMultiblock, DisplayName
 		return shape.getRequirementMap(inward).keys.all { offset ->
 			ship.contains(origin.x + offset.x, origin.y + offset.y, origin.z + offset.z)
 		}
+	}
+
+	internal fun requiredBlockPositions(sign: Sign): Sequence<Vec3i> {
+		val origin = getOriginLocation(sign)
+		return shape.getRequirementMap(sign.getFacing().oppositeFace).keys.asSequence().map { origin + it }
 	}
 }

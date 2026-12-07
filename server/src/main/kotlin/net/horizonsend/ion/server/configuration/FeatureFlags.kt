@@ -18,4 +18,5 @@ data class FeatureFlags(
 	val boardingRamps: Boolean = false,
 	val loadSpawnerData: Boolean = true,
     val explorationSpawns: Boolean = true,
+	val freightDebug: Boolean = false,
 )

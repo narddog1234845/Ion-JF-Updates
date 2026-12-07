@@ -4,6 +4,7 @@ import net.horizonsend.ion.server.IonServer
 import net.horizonsend.ion.server.configuration.PVPBalancingConfiguration.Throwables.ThrowableBalancing
 import net.horizonsend.ion.server.core.registration.keys.CustomItemKeys.DETONATOR
 import net.horizonsend.ion.server.features.custom.items.type.throwables.ThrownCustomItem
+import net.horizonsend.ion.server.features.economy.cargotrade.FreightDebug
 import net.horizonsend.ion.server.features.starship.damager.addToDamagers
 import net.horizonsend.ion.server.features.starship.damager.damager
 import net.horizonsend.ion.server.features.world.IonWorld.Companion.hasFlag
@@ -72,11 +73,14 @@ class ThrownDetonator(
 		}
 
 		val event = regeneratingBlockChange(item, block, blocks, 0.123f, true)
-		val called = event.callEvent()
-
-		if (!called && !world.hasFlag(WorldFlag.ARENA)) return
-
-		blocks.forEach { it.setType(Material.AIR, false) }
+		val finishTrace = FreightDebug.traceDetonation(damageSource, event)
+		try {
+			val called = event.callEvent()
+			if (!called && !world.hasFlag(WorldFlag.ARENA)) return
+			blocks.forEach { it.setType(Material.AIR, false) }
+		} finally {
+			finishTrace?.invoke()
+		}
 
 		damageSource?.damager()?.let {
 			addToDamagers(

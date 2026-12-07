@@ -10,6 +10,7 @@ import net.horizonsend.ion.common.utils.lpHasPermission
 import net.horizonsend.ion.server.core.registration.registries.CustomBlockRegistry.Companion.customBlock
 import net.horizonsend.ion.server.features.custom.blocks.misc.InteractableCustomBlock
 import net.horizonsend.ion.server.features.cache.PlayerSettingsCache.getSettingOrThrow
+import net.horizonsend.ion.server.features.economy.cargotrade.FreightDebug
 import net.horizonsend.ion.server.features.nations.region.Regions
 import net.horizonsend.ion.server.features.nations.region.types.RegionNPCSpaceStation
 import net.horizonsend.ion.server.features.nations.region.types.RegionSettlementZone
@@ -309,6 +310,7 @@ object ProtectionListener : SLEventListener() {
 		if (!isProtectedCity(location)) return
 
 		cancellable.isCancelled = true
+		FreightDebug.recordCancellation(cancellable, "upstream Ion ProtectionListener.onExplode")
 
 		blocks.forEach { block ->
 			if (Math.random() < 0.25) {

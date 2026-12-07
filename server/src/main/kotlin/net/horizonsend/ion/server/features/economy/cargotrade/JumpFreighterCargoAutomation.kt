@@ -41,6 +41,7 @@ import net.horizonsend.ion.server.miscellaneous.utils.coordinates.Vec3i
 import net.horizonsend.ion.server.miscellaneous.utils.coordinates.blockKey
 import net.horizonsend.ion.server.miscellaneous.utils.getBlockIfLoaded
 import net.horizonsend.ion.server.miscellaneous.utils.getBlockTypeSafe
+import net.horizonsend.ion.server.miscellaneous.utils.getFacing
 import net.horizonsend.ion.server.miscellaneous.utils.isShulkerBox
 import net.horizonsend.ion.server.miscellaneous.utils.slPlayerId
 import net.kyori.adventure.text.Component.text
@@ -187,11 +188,13 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 		}
 	}
 
-	private data class CargoIntegration(val pos: Vec3i, val sign: () -> Sign?)
+	private data class CargoIntegration(val chunks: Set<LoadChunk>, val sign: () -> Sign?) {
+		fun isIntact(): Boolean = sign()?.let { CargoPlacerMultiblock.signMatchesStructure(it, loadChunks = false) } == true
+	}
 
 	private fun openControlUi(player: Player, ship: ActiveControlledStarship) {
 		val integration = integrations[ship.dataId as Oid<*>]
-		if (integration == null || integration.sign() == null) {
+		if (integration == null || !integration.isIntact()) {
 			player.userError("Jump Freighter cargo controls are unavailable.")
 			return
 		}
@@ -215,12 +218,15 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 	private fun integrationFor(ship: ActiveControlledStarship, sign: Sign): CargoIntegration {
 		val world = sign.world
 		val position = Vec3i(sign.location)
+		val facing = sign.getFacing()
+		val chunks = (CargoPlacerMultiblock.requiredBlockPositions(sign) + position)
+			.map { LoadChunk(world, it.x shr 4, it.z shr 4) }.toSet()
 		return CargoIntegration(
-			pos = position,
+			chunks = chunks,
 			sign = {
 				if (ship.world != world) null
 				else (getBlockIfLoaded(world, position.x, position.y, position.z)?.state as? Sign)
-					?.takeIf { CargoPlacerMultiblock.isOnShip(it, ship) }
+					?.takeIf { CargoPlacerMultiblock.isOnShip(it, ship) && it.getFacing() == facing }
 			}
 		)
 	}
@@ -294,12 +300,33 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 				if (!checkingRecoveries.remove(key, ship)) return@sync
 				if (ActiveStarships[key] !== ship || operationStates[key] !== state || runtimes.containsKey(key)) return@sync
 				if (state.status != OperationStatus.LOADING.name && state.status != OperationStatus.INTERRUPTED.name) return@sync
-				if (!validShipment || integration.sign() == null || !recoverLoading(ship, integration, state)) interruptLoading(key)
+				if (!validShipment || !recoverLoading(ship, integration, state)) interruptLoading(key)
 			}
 		}
 	}
 
 	fun operationState(ship: ActiveControlledStarship): CargoOperationSnapshot? = operations[ship.dataId as Oid<*>]
+
+	internal fun describeOperation(key: Oid<*>): String = operationStates[key]?.let {
+		"operation=${it.operationId} type=${it.operationType} status=${it.status} progress=${it.processed}/${it.total}"
+	} ?: "operation=none"
+
+	internal fun debugStatus(player: Player) {
+		if (!FreightDebug.checkAccess(player)) return
+		val ship = ActiveStarships.findByPilot(player) ?: return player.userError("Pilot the affected ship first.")
+		if (!validateAccess(player, ship)) return
+		val intact = integrations[ship.dataId]?.isIntact()
+		player.sendMessage(text("Ship ${ship.dataId} ${describeOperation(ship.dataId)} terminalIntact=${intact ?: "unbound"}"))
+	}
+
+	internal fun debugInvalidate(player: Player) {
+		if (!FreightDebug.checkAccess(player)) return
+		val ship = ActiveStarships.findByPilot(player) ?: return player.userError("Pilot the affected ship first.")
+		if (!validateAccess(player, ship)) return
+		val runtime = runtimes[ship.dataId] ?: return player.userError("Start loading or unloading before simulating damage.")
+		checkTerminal(ship.dataId, runtime, intact = false)
+		player.sendMessage(text("Simulated Cargo Placer invalidation on ship ${ship.dataId}. ${describeOperation(ship.dataId)}"))
+	}
 
 	internal fun canUseFreightShipType(player: Player, type: String): Boolean =
 		hasFreightCapacity(type, player.hasPermission(EVENT_SHIP_PERMISSION))
@@ -319,7 +346,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 		if (!initialized || operationNeedsReconciliation(key) || count <= 0 || ship.hasPendingMovement || ship.isTeleporting ||
 			!validateAccess(player, ship) || isOperationActive(ship) || operationStates[key]?.status in ACTIVE_STATUS_NAMES
 		) return false
-		if (integrations[key]?.sign() == null) return false
+		if (integrations[key]?.isIntact() != true) return false
 		return availableSlots(ship, count).size == count
 	}
 
@@ -390,7 +417,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 	private fun requiredChunks(ship: ActiveControlledStarship, integration: CargoIntegration, slots: List<CargoSlot>): Set<LoadChunk> {
 		val world = ship.world
 		return buildSet {
-			add(LoadChunk(world, integration.pos.x shr 4, integration.pos.z shr 4))
+			addAll(integration.chunks)
 			for (slot in slots) {
 				for (x in slotChunkRange(slot.crate.x)) for (z in slotChunkRange(slot.crate.z)) {
 					add(LoadChunk(world, x, z))
@@ -508,7 +535,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 		onSaved: ((Boolean) -> Unit)? = null
 	): Boolean {
 		val key = ship.dataId
-		if (runtimes.containsKey(key)) return false
+		if (runtimes.containsKey(key) || !integration.isIntact()) return false
 		val savedSlots = state.slotKeys.mapNotNull(::decodeSlot)
 		val originalProgress = verifiedLoadProgress(ship, integration, state, savedSlots)
 		val (actual, slots) = if (originalProgress != null) {
@@ -550,15 +577,15 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 
 	private fun interruptLoading(key: Oid<*>) {
 		val state = operationStates[key] ?: return
-		if (state.status != OperationStatus.LOADING.name) return
+		if (!interruptPaidLoad(state, System.currentTimeMillis())) return
 		val runtime = runtimes.remove(key)
-		state.status = OperationStatus.INTERRUPTED.name
-		state.updatedAtMillis = System.currentTimeMillis()
 		operations[key] = snapshot(state)
-		releaseLoadChunks(key)
-		if (runtime != null && state.processed > 0) runtime.ship.calculateHitbox()
 		persist(state)
-		updateDisplays(key, clearHud = true)
+		releaseLoadChunks(key)
+		if (runtime != null && state.processed > 0) {
+			runCatching { runtime.ship.calculateHitbox() }.onFailure { log.warn("Unable to update ship hitbox after interrupting freight on $key", it) }
+		}
+		runCatching { updateDisplays(key, clearHud = true) }.onFailure { log.warn("Unable to refresh freight displays for $key", it) }
 	}
 
 	private fun showUi(player: Player, ship: ActiveControlledStarship, integration: CargoIntegration) {
@@ -638,7 +665,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 
 	private fun revalidate(player: Player, original: ActiveControlledStarship): Boolean {
 		val ship = ActiveStarships[original.dataId] as? ActiveControlledStarship
-		if (ship == null || ship !== original || !validateAccess(player, ship) || integrations[ship.dataId]?.sign() == null) {
+		if (ship == null || ship !== original || !validateAccess(player, ship) || integrations[ship.dataId]?.isIntact() != true) {
 			player.closeInventory()
 			return false
 		}
@@ -702,7 +729,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 		}
 		ShipmentManager.prepareJumpFreighterImport(player, importer, sources, canContinue = {
 			ActiveStarships[ship.dataId] === ship && player.world == ship.world && ship.playerPilot == player &&
-				canUseFreightShipType(player, ship.type.name) && integration.sign() != null && importerAvailable(importer, player)
+				canUseFreightShipType(player, ship.type.name) && integration.isIntact() && importerAvailable(importer, player)
 		}) { session, error ->
 			if (pendingOperations[key] != request) return@prepareJumpFreighterImport
 			if (session == null || session.total == 0) {
@@ -710,7 +737,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 				if (player.isOnline) player.userError(error ?: "There are no eligible shipment crates for ${importer.displayName} aboard this ship.")
 				return@prepareJumpFreighterImport
 			}
-			if (!player.isOnline || !revalidate(player, ship)) {
+			if (!player.isOnline || !revalidate(player, ship) || integrations[key] !== integration) {
 				pendingOperations.remove(key, request)
 				return@prepareJumpFreighterImport
 			}
@@ -816,8 +843,11 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 			operationStates.forEach { (key, state) ->
 				if (state.pendingForfeiture) reconcileStoppedLoading(key, state)
 			}
-			runtimes.keys.forEach { key ->
-				runCatching { updateDisplays(key) }.onFailure { log.warn("Unable to refresh freight displays for $key", it) }
+			runtimes.forEach { (key, runtime) ->
+				runCatching {
+					// Detect damage even while waiting for Mongo. Ready operations check before their next crate.
+					if (runtime.ready || checkTerminal(key, runtime)) updateDisplays(key)
+				}.onFailure { log.warn("Unable to refresh freight status for $key", it) }
 			}
 		}
 		runtimes.forEach(::processOperation)
@@ -835,17 +865,23 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 		}
 	}
 
+	private fun checkTerminal(key: Oid<*>, runtime: RuntimeOperation, intact: Boolean = runtime.integration.isIntact()): Boolean {
+		if (intact) return true
+		if (FreightDebug.isEnabled()) log.info("Cargo Placer invalidated on ship $key. ${describeOperation(key)}")
+		if (runtime.state.operationType == OperationType.LOADING.name && !runtime.ship.isExploding) interruptLoading(key)
+		else failOperation(key, reviewLoading = true)
+		return false
+	}
+
 	private fun processOperation(key: Oid<*>, runtime: RuntimeOperation) {
 		if (!runtime.ready) return
 		try {
-			if (ActiveStarships[runtime.ship.dataId] !== runtime.ship || runtime.ship.isExploding || runtime.integration.sign() == null) {
-				val sign = runtime.integration.pos
-				val loaded = runtime.ship.world.isChunkLoaded(sign.x shr 4, sign.z shr 4)
-				if (runtime.state.operationType == OperationType.LOADING.name && !runtime.ship.isExploding && !loaded) interruptLoading(key)
-				else failOperation(key, reviewLoading = true)
+			if (ActiveStarships[runtime.ship.dataId] !== runtime.ship || runtime.ship.isExploding) {
+				failOperation(key, reviewLoading = true)
 				return
 			}
 			if (runtime.state.status == OperationStatus.UNLOADING.name) {
+				if (!checkTerminal(key, runtime)) return
 				val session = runtime.importSession
 				if (session == null) {
 					failOperation(key, false)
@@ -889,6 +925,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 			val now = System.nanoTime()
 			val cadence = loadingCadence.get(key) { CargoLoadCadence(now) }
 			if (cadence.delayNanos(now) > 0L) return
+			if (!checkTerminal(key, runtime)) return
 			val index = runtime.state.processed
 			val slot = runtime.slots[index]
 			if (!cargoSlotChunksLoaded(runtime.ship.world, slot)) {
@@ -928,7 +965,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 			}
 		} catch (exception: Throwable) {
 			log.error("Unexpected error while processing Jump Freighter operation ${runtime.state._id}", exception)
-			failOperation(key, reviewLoading = true)
+			if (runtimes[key] === runtime) failOperation(key, reviewLoading = true)
 		}
 	}
 
@@ -960,8 +997,8 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 		operations[key] = snapshot(state)
 		val runtime = runtimes.remove(key)
 		releaseLoadChunks(key)
-		if (runtime != null && state.processed > 0) runtime.ship.calculateHitbox()
 		persistAndSettle(state, runtime?.importSession, stopped = true)
+		if (runtime != null && state.processed > 0) runtime.ship.calculateHitbox()
 		updateDisplays(key, clearHud = true)
 	}
 
@@ -1142,27 +1179,30 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 		if (!validateAccess(player, ship)) return
 		val state = operationStates[ship.dataId]
 		val integration = integrations[ship.dataId]
-		if (!initialized || integration?.sign() == null) {
-			player.userError("Open the affected ship's Cargo Placer before recovering the load.")
+		if (!initialized || integration?.isIntact() != true) {
+			player.userError("Open the affected ship's intact Cargo Placer before recovering the load.")
 			return
 		}
 		if (state == null) {
 			reattachOrphanedLoad(player, ship, integration, operationId)
 			return
 		}
-		if (state.operationId != operationId ||
-			state.operationType != OperationType.LOADING.name || state.status !in setOf(OperationStatus.REVIEW_REQUIRED.name, OperationStatus.INTERRUPTED.name)
-		) {
+		if (!isReviewedLoad(state, operationId)) {
 			player.userError("No matching interrupted paid load on this ship.")
+			return
+		}
+		if (checkingRecoveries.putIfAbsent(ship.dataId, ship) != null) {
+			player.userError("A recovery check is already running for this ship.")
 			return
 		}
 		Tasks.async {
 			val valid = validRecoveryShipment(state)
 			Tasks.sync {
+				if (!checkingRecoveries.remove(ship.dataId, ship)) return@sync
 				if (!player.isOnline || ActiveStarships.findByPilot(player) !== ship || operationStates[ship.dataId] !== state) return@sync
 				if (!player.hasPermission("starlegacy.starshipdebug") || !validateAccess(player, ship)) return@sync
-				if (state.status !in setOf(OperationStatus.REVIEW_REQUIRED.name, OperationStatus.INTERRUPTED.name)) return@sync
-				if (!valid || integration.sign() == null) {
+				if (!isReviewedLoad(state, operationId)) return@sync
+				if (!valid) {
 					player.userError("Recovery refused for $operationId. Verify the unexpired shipment, original slot positions, and crate tags.")
 					return@sync
 				}
@@ -1245,7 +1285,7 @@ object JumpFreighterCargoAutomation : IonServerComponent() {
 
 	private fun resumeReviewedLoad(player: Player, ship: ActiveControlledStarship, integration: CargoIntegration, state: CargoOperationData, allowTranslation: Boolean) {
 		val operationId = state.operationId
-		val accepted = integration.sign() != null && recoverLoading(ship, integration, state, allowTranslation) { saved ->
+		val accepted = recoverLoading(ship, integration, state, allowTranslation) { saved ->
 			if (saved) {
 				log.info("${player.name} recovered paid freight operation $operationId from ${state.processed}/${state.total}")
 				if (player.isOnline) player.sendMessage(text("Recovered paid load $operationId using the original payment."))

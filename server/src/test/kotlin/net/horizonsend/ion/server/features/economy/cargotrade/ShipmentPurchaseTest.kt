@@ -121,6 +121,28 @@ class ShipmentPurchaseTest {
 	}
 
 	@Test
+	fun `terminal damage interrupts the paid queue once and leaves it eligible for reviewed recovery or stop`() {
+		val state = JumpFreighterCargoOperation(
+			shipId = objId<StarshipData>(), owner = UUID.randomUUID().slPlayerId, operationType = OperationType.LOADING.name,
+			status = OperationStatus.LOADING.name, processed = 1, total = 2, startedAtMillis = 1L, updatedAtMillis = 1L,
+			slotKeys = listOf("slot one", "slot two"), queuedItems = listOf("paid item"), shipmentId = "paid shipment",
+			loadWorldId = "trade-world-id", loadComputerKey = 42L
+		)
+		val original = state.copy()
+		assertFalse(isReviewedLoad(state, state.operationId))
+		assertTrue(interruptPaidLoad(state, 2L))
+		assertEquals(original.copy(status = OperationStatus.INTERRUPTED.name, updatedAtMillis = 2L), state)
+		assertFalse(interruptPaidLoad(state, 3L))
+		assertTrue(isReviewedLoad(state, state.operationId))
+		assertFalse(isReviewedLoad(state, "different operation"))
+		assertFalse(isReviewedLoad(state.copy(pendingForfeiture = true), state.operationId))
+		assertFalse(isReviewedLoad(state.copy(status = OperationStatus.LOADING.name), state.operationId))
+		assertFalse(interruptPaidLoad(state.copy(operationType = OperationType.UNLOADING.name), 3L))
+		assertTrue(canStopCargo(OperationStatus.INTERRUPTED, OperationType.LOADING, verifiedLoad = true))
+		assertFalse(canStopCargo(OperationStatus.INTERRUPTED, OperationType.LOADING, verifiedLoad = false))
+	}
+
+	@Test
 	fun `staff recovery translates the saved queue only when every tagged crate agrees`() {
 		val slots = List(1252) { index ->
 			CargoSlot(Vec3i(index * 2, 81, 8), Vec3i(index * 2, 82, 8), BlockFace.UP)

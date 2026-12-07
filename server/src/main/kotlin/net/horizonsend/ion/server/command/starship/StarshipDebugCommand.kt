@@ -8,6 +8,7 @@ import net.horizonsend.ion.common.extensions.information
 import net.horizonsend.ion.common.extensions.success
 import net.horizonsend.ion.common.extensions.userError
 import net.horizonsend.ion.server.IonServer
+import net.horizonsend.ion.server.features.economy.cargotrade.FreightDebug
 import net.horizonsend.ion.server.features.economy.cargotrade.JumpFreighterCargoAutomation
 import net.horizonsend.ion.server.command.SLCommand
 import net.horizonsend.ion.server.features.ai.module.targeting.TargetingModule
@@ -43,6 +44,18 @@ object StarshipDebugCommand : SLCommand() {
 	@Subcommand("freight recover")
 	fun onFreightRecover(sender: Player, operationId: String) =
 		JumpFreighterCargoAutomation.recoverReviewedLoad(sender, operationId)
+
+	@Subcommand("freight status")
+	fun onFreightStatus(sender: Player) = JumpFreighterCargoAutomation.debugStatus(sender)
+
+	@Subcommand("freight invalidate")
+	fun onFreightInvalidate(sender: Player) = JumpFreighterCargoAutomation.debugInvalidate(sender)
+
+	@Subcommand("freight trace")
+	fun onFreightTrace(sender: Player) = FreightDebug.trace(sender)
+
+	@Subcommand("freight untrace")
+	fun onFreightUntrace(sender: Player) = FreightDebug.stopTrace(sender)
 
 	@Suppress("Unused")
 	@Subcommand("teleport")

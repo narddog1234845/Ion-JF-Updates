@@ -15,6 +15,18 @@ internal fun canStopCargo(status: OperationStatus, type: OperationType, verified
 	else -> false
 }
 
+internal fun interruptPaidLoad(state: JumpFreighterCargoOperation, nowMillis: Long): Boolean {
+	if (state.operationType != OperationType.LOADING.name || state.status != OperationStatus.LOADING.name) return false
+	state.status = OperationStatus.INTERRUPTED.name
+	state.updatedAtMillis = nowMillis
+	return true
+}
+
+internal fun isReviewedLoad(state: JumpFreighterCargoOperation, operationId: String): Boolean =
+	state.operationId == operationId && state.operationType == OperationType.LOADING.name &&
+		(state.status == OperationStatus.INTERRUPTED.name || state.status == OperationStatus.REVIEW_REQUIRED.name) &&
+		!state.pendingForfeiture && state.unsettledDeliveries.isEmpty()
+
 internal fun matchesOrphanedLoadSite(
 	state: JumpFreighterCargoOperation,
 	captain: SLPlayerId,
